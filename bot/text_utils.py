@@ -218,3 +218,85 @@ def format_number(value: str | float | int) -> str:
     if abs(number - round(number)) < 1e-9:
         return f"{int(round(number)):,}".replace(",", " ")
     return f"{number:,.2f}".replace(",", " ").replace(".", ",")
+
+
+# Стоп-слова для сравнения заголовков новостей из разных источников.
+_TITLE_STOPWORDS = {
+    "для", "или", "что", "как", "это", "при", "над", "под", "уже", "еще", "ещё",
+    "новый", "новая", "новое", "новые", "новую", "новой", "новых", "новым", "нового",
+    "игра", "игры", "игру", "игр", "от", "из",
+    "года", "год", "году", "будет", "может", "стал", "стала", "стало", "про",
+    "без", "после", "перед", "свой", "свою", "свои", "этот", "эта", "эти", "они",
+    "она", "оно", "все", "всё", "только", "даже", "есть", "нет", "также", "который",
+    "которая", "которые", "когда", "где", "чем", "тем", "его", "ее", "её", "их",
+    "вас", "нам", "нас", "от", "из", "на", "по", "за", "до", "со", "ко", "об", "во",
+    "же", "ли", "бы", "не", "ни", "но", "да", "то", "всё", "уже", "ещё",
+    "the", "and", "for", "with", "that", "this", "from", "have",
+    "will", "are", "was", "but", "not", "its", "into", "about", "after", "over",
+    "more", "new", "game", "games", "can", "you", "your", "our", "out", "all",
+}
+
+_WORD_RE = re.compile(r"[a-zа-я0-9]+", re.IGNORECASE)
+
+
+def title_tokens(title: str) -> set[str]:
+    """Значимые слова заголовка для нечёткого поиска дублей между источниками."""
+    normalized = normalize_key(title)
+    tokens = set(_WORD_RE.findall(normalized))
+    return {token for token in tokens if token not in _TITLE_STOPWORDS and (len(token) >= 2)}
+
+
+def _same_title_word(first: str, second: str) -> bool:
+    """Слова совпадают или имеют общую основу (анонс / анонсировала, выйдет / выхода)."""
+    if first == second:
+        return True
+    return len(first) >= 4 and len(second) >= 4 and first[:4] == second[:4]
+
+
+def titles_similar(first: str, second: str) -> bool:
+    """True, если два заголовка описывают одну и ту же новость.
+
+    Сравниваем множества значимых слов (с учётом однокоренных форм): важно и пересечение
+    (минимум 2 общих слова), и доля Жаккара, чтобы не склеивать разные новости про одну игру.
+    """
+    a = title_tokens(first)
+    b = title_tokens(second)
+    if not a or not b:
+        return normalize_key(first) == normalize_key(second) and bool(normalize_key(first))
+    matched_a = {token for token in a if any(_same_title_word(token, other) for other in b)}
+    if len(matched_a) < 2:
+        return False
+    matched_b = {token for token in b if any(_same_title_word(token, other) for other in a)}
+    common = len(matched_a) + len(matched_b)
+    union = len(a) + len(b)
+    jaccard = common / union if union else 0.0
+    return jaccard >= 0.5 or (min(len(matched_a), len(matched_b)) >= 3 and jaccard >= 0.34)
+
+
+def _word_shingles(text: str, size: int = 4) -> set[tuple[str, ...]]:
+    words = _WORD_RE.findall((text or "").lower().replace("ё", "е"))
+    if len(words) < size:
+        return set()
+    return {tuple(words[index : index + size]) for index in range(len(words) - size + 1)}
+
+
+def similarity_ratio(candidate: str, source: str, *, shingle_size: int = 4) -> float:
+    """Доля N-грамм кандидата, которые дословно встречаются в исходном тексте."""
+    candidate_shingles = _word_shingles(candidate, shingle_size)
+    if not candidate_shingles:
+        return 0.0
+    source_shingles = _word_shingles(source, shingle_size)
+    if not source_shingles:
+        return 0.0
+    return len(candidate_shingles & source_shingles) / len(candidate_shingles)
+
+
+def is_too_similar(candidate: str, source: str, *, threshold: float = 0.3) -> bool:
+    """Защита от копирования: ИИ-текст не должен состоять из фраз исходника."""
+    if not candidate or not source:
+        return False
+    if len(candidate.strip()) >= 40 and candidate.strip().lower() in source.strip().lower():
+        return True
+    if similarity_ratio(candidate, source, shingle_size=4) >= threshold:
+        return True
+    return similarity_ratio(candidate, source, shingle_size=6) >= 0.12

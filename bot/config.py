@@ -60,6 +60,13 @@ class Settings:
     yandex_temperature: float = 0.7
     posting_enabled: bool = True
     log_level: str = "INFO"
+    # Автопубликация актуальных новостей
+    news_poll_minutes: int = 15
+    news_min_interval_minutes: int = 45
+    news_max_age_hours: int = 12
+    news_max_per_day: int = 8
+    news_quiet_start: int = 23
+    news_quiet_end: int = 8
 
     @property
     def channel_chat_id(self) -> int | str:
@@ -120,6 +127,24 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
     if channel_tag and not channel_tag.startswith("@"):
         channel_tag = "@" + channel_tag
 
+    news_poll_minutes = _env_int("NEWS_POLL_MINUTES", 15)
+    news_min_interval_minutes = _env_int("NEWS_MIN_INTERVAL_MINUTES", 45)
+    news_max_age_hours = _env_int("NEWS_MAX_AGE_HOURS", 12)
+    news_max_per_day = _env_int("NEWS_MAX_PER_DAY", 8)
+    news_quiet_start = _env_int("NEWS_QUIET_START", 23)
+    news_quiet_end = _env_int("NEWS_QUIET_END", 8)
+    for name, value, minimum in (
+        ("NEWS_POLL_MINUTES", news_poll_minutes, 1),
+        ("NEWS_MIN_INTERVAL_MINUTES", news_min_interval_minutes, 0),
+        ("NEWS_MAX_AGE_HOURS", news_max_age_hours, 1),
+        ("NEWS_MAX_PER_DAY", news_max_per_day, 1),
+    ):
+        if value < minimum:
+            raise ConfigError(f"Переменная {name} должна быть не меньше {minimum}, получено: {value}")
+    for name, value in (("NEWS_QUIET_START", news_quiet_start), ("NEWS_QUIET_END", news_quiet_end)):
+        if not 0 <= value <= 23:
+            raise ConfigError(f"Переменная {name} должна быть часом от 0 до 23, получено: {value}")
+
     return Settings(
         bot_token=bot_token,
         channel_id=channel_id,
@@ -134,4 +159,10 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         yandex_temperature=_env_float("YANDEX_GPT_TEMPERATURE", 0.7),
         posting_enabled=_env_bool("POSTING_ENABLED", True),
         log_level=_env("LOG_LEVEL", "INFO").upper() or "INFO",
+        news_poll_minutes=news_poll_minutes,
+        news_min_interval_minutes=news_min_interval_minutes,
+        news_max_age_hours=news_max_age_hours,
+        news_max_per_day=news_max_per_day,
+        news_quiet_start=news_quiet_start,
+        news_quiet_end=news_quiet_end,
     )

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import calendar
 import html as html_lib
+import json
 import logging
 import math
 import re
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,13 +18,64 @@ import feedparser
 
 from .http import HttpClient, HttpError
 from .models import DiscountItem, FreeGameItem, MemeItem, NewsItem, SteamDetails
-from .text_utils import clean_html, format_number, normalize_key, normalize_url, truncate_text
+from .text_utils import (
+    clean_html,
+    format_number,
+    normalize_key,
+    normalize_url,
+    title_tokens,
+    titles_similar,
+    truncate_text,
+)
 
 logger = logging.getLogger(__name__)
 
 DTF_RSS_URL = "https://dtf.ru/rss"
 # DTF публикует в общем RSS не только игры (кино, музыка и т.д.) — берём только игровой раздел
 DTF_GAMING_SECTIONS = {"games"}
+
+
+@dataclass(frozen=True, slots=True)
+class NewsFeed:
+    name: str
+    url: str
+    weight: float
+
+
+# Свежие русскоязычные игровые новости. Каждый опрос собирает все ленты параллельно.
+NEWS_FEEDS: tuple[NewsFeed, ...] = (
+    NewsFeed("dtf", "https://dtf.ru/rss", 1.0),
+    NewsFeed("stopgame", "https://stopgame.ru/rss/rss_news.xml", 1.0),
+    NewsFeed("igromania", "https://www.igromania.ru/rss/news.xml", 0.95),
+    NewsFeed("3dnews", "https://3dnews.ru/games/rss", 0.9),
+    NewsFeed("goha", "https://www.goha.ru/rss/news", 0.85),
+    NewsFeed("app2top", "https://app2top.ru/feed/", 0.55),
+)
+FEED_WEIGHTS = {feed.name: feed.weight for feed in NEWS_FEEDS}
+
+# Что не считаем актуальной новостью для канала (поздравления, итоги, подборки, интервью).
+LOW_VALUE_NEWS_RE = re.compile(
+    r"(?:"
+    r"с\s+новым\s+годом|с\s+наступающим|поздравля(?:ет|ют|ем)|новогодн\w*\s+открытк"
+    r"|подводя\s+итоги|подв[её]л[аи]?\s+итоги|итоги\s+года|итоги\s+20\d\d"
+    r"|лучших\s+игр|лучшие\s+игры|игра\s+года|топ[-\s]?\d|подборк[аи]"
+    r"|рейтинг\s+лучших|выбор\s+читателей|самые\s+популярные|фаворит\w*\s+читателей"
+    r"|\bколонка\b|\bмнение\b|\bинтервью\b|\bопрос\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Ключевые слова, из-за которых новость интереснее для широкой аудитории.
+IMPORTANT_NEWS_RE = re.compile(
+    r"(?:анонс|релиз|вышел|вышла|выйдет|дата\s+выхода|трейлер|патч|обновлен|"
+    r"бесплатн|раздач|скидк|распродаж|утечк|слив|отмен|перенос|закрыл|запрет|"
+    r"взлом|эксклюзив|гта|gta|valve|rockstar|playstation|xbox|nintendo|steam|epic)",
+    re.IGNORECASE,
+)
+
+ARTICLE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 # Ключевые слова для «срочных» новостей DTF
 HOT_KEYWORDS = [
@@ -140,6 +195,29 @@ def _is_dtf_gaming_link(link: str) -> bool:
     return section in DTF_GAMING_SECTIONS
 
 
+def _entry_published_at(entry: Any) -> datetime | None:
+    """Дата публикации записи RSS/Atom в UTC (feedparser уже парсит большинство форматов)."""
+    for key in ("published_parsed", "updated_parsed", "created_parsed"):
+        parsed = entry.get(key)
+        if parsed:
+            try:
+                return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                continue
+    for key in ("published", "updated", "created"):
+        raw = str(entry.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    return None
+
+
 def parse_dtf_feed(xml_text: str, limit: int = 6) -> list[NewsItem]:
     """Парсит RSS DTF в список игровых новостей (кино/музыка отфильтровываются)."""
     feed = feedparser.parse(xml_text)
@@ -189,6 +267,7 @@ def parse_dtf_feed(xml_text: str, limit: int = 6) -> list[NewsItem]:
                 image=image_url,
                 source="dtf",
                 dedup_key=normalize_key(title),
+                published_at=_entry_published_at(entry),
             )
         )
     return items
@@ -629,14 +708,11 @@ def parse_generic_feed(xml_text: str, source: str, limit: int = 5) -> list[NewsI
         if not content_html:
             content_html = str(entry.get("summary") or entry.get("description") or "")
 
-        summary = clean_html(content_html)
-        summary = re.sub(
-            r"\s*(?:Read more|Continue reading|Читать далее)\s*\.?\s*$", "", summary, flags=re.IGNORECASE
-        ).strip()
+        summary = _clean_feed_summary(clean_html(content_html))
         if len(summary) < 10:
             summary = ""
         else:
-            summary = truncate_text(summary, 600)
+            summary = truncate_text(summary, 700)
 
         items.append(
             NewsItem(
@@ -646,9 +722,25 @@ def parse_generic_feed(xml_text: str, source: str, limit: int = 5) -> list[NewsI
                 image=_feed_image_url(entry, content_html),
                 source=source,
                 dedup_key=normalize_key(title),
+                published_at=_entry_published_at(entry),
             )
         )
     return items
+
+
+def _clean_feed_summary(summary: str) -> str:
+    """Убирает из RSS-описания служебный мусор вроде «[…]», «Читать дальше →» и обрезков."""
+    text = (summary or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"\s*(?:Read more|Continue reading|Читать далее|Читать дальше)\s*[→.]*\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*\[\s*(?:…|\.\.\.|&hellip;)\s*\]\s*$", "", text)
+    text = re.sub(r"\s*Читать дальше\s*→?\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+    # Описание из одного многоточия/обрезка не несёт смысла
+    if re.fullmatch(r"[\[\]().…\s]+", text) or len(text) < 10:
+        return ""
+    return text
 
 
 async def get_global_news(client: HttpClient, limit: int = 5) -> list[NewsItem]:
@@ -667,6 +759,304 @@ async def get_global_news(client: HttpClient, limit: int = 5) -> list[NewsItem]:
             logger.warning("Резервный RSS %s не ответил: %s", url, exc)
     logger.warning("Не удалось получить мировые новости ни из Reddit, ни из резервных RSS")
     return []
+
+
+# ====================================================================== Свежие новости
+def is_low_value_news(item: NewsItem) -> bool:
+    """Отсекает поздравления, итоги года, подборки, интервью и прочий не-новостной шум."""
+    return bool(LOW_VALUE_NEWS_RE.search(f"{item.title} {item.summary}"))
+
+
+def score_news_item(
+    item: NewsItem,
+    *,
+    now: datetime,
+    max_age_hours: int,
+    source_weight: float | None = None,
+) -> float:
+    """Оценка кандидата: свежесть важнее всего, затем источник, картинка и инфоповод."""
+    published = item.published_at or now
+    age_hours = max(0.0, (now - published).total_seconds() / 3600)
+    freshness = max(0.0, 1.0 - age_hours / max(int(max_age_hours), 1))
+    weight = FEED_WEIGHTS.get(item.source, 0.5) if source_weight is None else source_weight
+    score = freshness * 3.0 + weight
+    if item.image:
+        score += 0.35
+    if len(item.summary) >= 100:
+        score += 0.2
+    if IMPORTANT_NEWS_RE.search(f"{item.title} {item.summary}"):
+        score += 0.25
+    return round(score, 4)
+
+
+def cluster_news_items(items: list[NewsItem]) -> list[list[NewsItem]]:
+    """Группирует материалы разных изданий об одном событии по похожести заголовков."""
+    clusters: list[list[NewsItem]] = []
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ordered = sorted(
+        items,
+        key=lambda it: (it.score, it.published_at or epoch, len(it.summary), len(it.title)),
+        reverse=True,
+    )
+    for item in ordered:
+        for cluster in clusters:
+            if any(
+                other.key == item.key
+                or (other.link and other.link == item.link)
+                or titles_similar(item.title, other.title)
+                for other in cluster
+            ):
+                cluster.append(item)
+                break
+        else:
+            clusters.append([item])
+    return clusters
+
+
+async def _fetch_feed_items(client: HttpClient, feed: NewsFeed, limit: int) -> list[NewsItem]:
+    xml_text = await client.get_text(feed.url, headers=FEED_HEADERS, retries=1, timeout=20)
+    if feed.name == "dtf":
+        return parse_dtf_feed(xml_text, limit=limit)
+    return parse_generic_feed(xml_text, source=feed.name, limit=limit)
+
+
+async def get_fresh_news(
+    client: HttpClient,
+    *,
+    max_age_hours: int = 12,
+    per_source: int = 12,
+    per_source_limit: int = 4,
+    limit: int = 40,
+    now: datetime | None = None,
+) -> list[NewsItem]:
+    """Собирает свежие новости из всех лент, убирает шум и дубли, сортирует по оценке."""
+    now = (now or datetime.now(timezone.utc))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+
+    results = await asyncio.gather(
+        *(_fetch_feed_items(client, feed, per_source) for feed in NEWS_FEEDS),
+        return_exceptions=True,
+    )
+
+    collected: list[NewsItem] = []
+    for feed, result in zip(NEWS_FEEDS, results):
+        if isinstance(result, BaseException):
+            logger.warning("Лента новостей %s не ответила: %s", feed.name, result)
+            continue
+        for item in result:
+            if item.published_at is None:
+                continue
+            age_seconds = (now - item.published_at).total_seconds()
+            # Слишком старые и явно «из будущего» записи пропускаем
+            if age_seconds > max_age_hours * 3600 or age_seconds < -6 * 3600:
+                continue
+            if is_low_value_news(item):
+                continue
+            item.score = score_news_item(item, now=now, max_age_hours=max_age_hours, source_weight=feed.weight)
+            collected.append(item)
+
+    # Точные дубли внутри одного источника
+    by_key: dict[str, NewsItem] = {}
+    for item in collected:
+        existing = by_key.get(item.key)
+        if existing is None or item.score > existing.score:
+            by_key[item.key] = item
+
+    clusters = cluster_news_items(list(by_key.values()))
+    representatives: list[NewsItem] = []
+    for cluster in clusters:
+        cluster.sort(
+            key=lambda it: (it.score, it.published_at or datetime(1970, 1, 1, tzinfo=timezone.utc)),
+            reverse=True,
+        )
+        representatives.append(cluster[0])
+
+    representatives.sort(
+        key=lambda it: (it.score, it.published_at or datetime(1970, 1, 1, tzinfo=timezone.utc)),
+        reverse=True,
+    )
+    # Ограничиваем число кандидатов от одной ленты, чтобы одна плодовитая лента не вытесняла остальные
+    selected: list[NewsItem] = []
+    source_counts: dict[str, int] = {}
+    for item in representatives:
+        if per_source_limit > 0 and source_counts.get(item.source, 0) >= per_source_limit:
+            continue
+        selected.append(item)
+        source_counts[item.source] = source_counts.get(item.source, 0) + 1
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+# ---------------------------------------------------------------------- Текст статьи
+def _meta_content(html_text: str, names: tuple[str, ...]) -> str | None:
+    for name in names:
+        patterns = (
+            rf'<meta[^>]+(?:property|name)=["\']{re.escape(name)}["\'][^>]+content=["\']([^"\']+)["\']',
+            rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(name)}["\']',
+        )
+        for pattern in patterns:
+            match = re.search(pattern, html_text, re.IGNORECASE)
+            if match:
+                value = html_lib.unescape(match.group(1)).strip()
+                if value:
+                    return value
+    return None
+
+
+def _clean_article_text(text: str) -> str:
+    lines: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw_line.replace("\xa0", " ")).strip()
+        if not line:
+            continue
+        if re.match(
+            r"^(?:Читайте также|Читать также|Смотрите также|Подписывайтесь|Подписаться|"
+            r"Реклама|Поделиться|Комментарии|Теги:|Источник:|Фото:|Обложка:)",
+            line,
+            re.IGNORECASE,
+        ):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _strip_article_fragment(fragment: str) -> str:
+    fragment = re.sub(
+        r"<(script|style|noscript|figure|figcaption|aside|nav|footer|header)\b[\s\S]*?</\1>",
+        " ",
+        fragment,
+        flags=re.IGNORECASE,
+    )
+    fragment = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
+    fragment = re.sub(r"</(?:p|div|h[1-6]|li|blockquote|article|section)>", "\n", fragment, flags=re.IGNORECASE)
+    fragment = re.sub(r"<[^>]+>", " ", fragment)
+    text = html_lib.unescape(fragment).replace("\xa0", " ")
+    return _clean_article_text(text)
+
+
+def _jsonld_article_bodies(html_text: str) -> list[str]:
+    bodies: list[str] = []
+    for raw in re.findall(
+        r'<script[^>]+application/ld\+json[^>]*>([\s\S]*?)</script>', html_text, re.IGNORECASE
+    ):
+        try:
+            data = json.loads(raw.strip())
+        except (ValueError, TypeError):
+            continue
+        stack: list[Any] = [data]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, dict):
+                body = obj.get("articleBody")
+                if isinstance(body, str) and len(body.strip()) >= 100:
+                    bodies.append(_clean_article_text(body))
+                stack.extend(obj.values())
+            elif isinstance(obj, list):
+                stack.extend(obj)
+    return bodies
+
+
+def _div_blocks_by_class(html_text: str, class_pattern: str) -> list[str]:
+    """Возвращает внутренний HTML блоков <div>, у которых class подходит под шаблон.
+
+    Учитывает вложенные <div>, чтобы не обрезать текст статьи на первом закрывающем теге.
+    """
+    class_re = re.compile(class_pattern, re.IGNORECASE)
+    open_re = re.compile(r'<div\b[^>]*\bclass=["\']([^"\']*)["\'][^>]*>', re.IGNORECASE)
+    tag_re = re.compile(r"<div\b|</div>", re.IGNORECASE)
+    blocks: list[str] = []
+    pos = 0
+    while True:
+        match = open_re.search(html_text, pos)
+        if not match:
+            break
+        if not class_re.search(match.group(1)):
+            pos = match.end()
+            continue
+        depth = 1
+        scan = match.end()
+        end = len(html_text)
+        while depth > 0:
+            tag = tag_re.search(html_text, scan)
+            if not tag:
+                end = len(html_text)
+                break
+            if tag.group(0).startswith("</"):
+                depth -= 1
+                if depth == 0:
+                    end = tag.start()
+                    break
+            else:
+                depth += 1
+            scan = tag.end()
+        blocks.append(html_text[match.end() : end])
+        pos = end + 1
+    return blocks
+
+
+def extract_article_text(html_text: str, source: str = "", title: str = "") -> tuple[str, str | None]:
+    """Достаёт основной текст статьи и og:image из HTML. Возвращает (текст, картинка)."""
+    if not html_text:
+        return "", None
+    og_image = _meta_content(html_text, ("og:image:secure_url", "og:image", "twitter:image"))
+    og_description = _meta_content(html_text, ("og:description", "twitter:description", "description")) or ""
+
+    candidates: list[str] = []
+    candidates.extend(_jsonld_article_bodies(html_text))
+
+    if source in ("dtf", "stopgame"):
+        for match in re.finditer(r"<article\b[^>]*>([\s\S]*?)</article>", html_text, re.IGNORECASE):
+            text = _strip_article_fragment(match.group(1))
+            if len(text) >= 120:
+                candidates.append(text)
+
+    # Универсальный вариант: теги <article> и типовые блоки текста (DTF, Игромания, Goha, App2Top и др.)
+    for match in re.finditer(r"<article\b[^>]*>([\s\S]*?)</article>", html_text, re.IGNORECASE):
+        text = _strip_article_fragment(match.group(1))
+        if len(text) >= 160:
+            candidates.append(text)
+    # Сначала узкие блоки именно с телом статьи, чтобы не захватить навигацию и «другие новости»
+    primary_blocks: list[str] = []
+    for block in _div_blocks_by_class(
+        html_text,
+        r"(?:editor[-_]body|article[-_]body|article__body|material-content|post[-_]content|article[-_]text)",
+    ):
+        text = _strip_article_fragment(block)
+        if len(text) >= 100:
+            primary_blocks.append(text)
+    if primary_blocks:
+        candidates.extend(primary_blocks)
+    else:
+        for block in _div_blocks_by_class(
+            html_text, r"(?:article[-_]content|article__content|entry[-_]content|news[-_]content)"
+        ):
+            text = _strip_article_fragment(block)
+            if len(text) >= 100:
+                candidates.append(text)
+
+    candidates = [c for c in candidates if len(c) >= 100]
+    if candidates:
+        text = max(candidates, key=len)
+    else:
+        text = _clean_article_text(og_description)
+    if og_description and len(og_description) > len(text) and len(og_description) >= 100:
+        text = _clean_article_text(og_description)
+    return text[:5000], og_image
+
+
+async def fetch_article_content(client: HttpClient, item: NewsItem) -> tuple[str, str | None]:
+    """Загружает страницу новости и возвращает полный текст статьи и картинку (если есть)."""
+    if not item.link.startswith(("http://", "https://")):
+        return "", None
+    try:
+        html_text = await client.get_text(item.link, headers=ARTICLE_HEADERS, retries=1, timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Не удалось загрузить статью %s: %s", item.link, exc)
+        return "", None
+    return extract_article_text(html_text, source=item.source, title=item.title)
 
 
 # ====================================================================== Telegram channels

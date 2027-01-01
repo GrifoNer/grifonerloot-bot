@@ -66,7 +66,7 @@ async def _send_startup_message(
         "",
         "<b>Расписание:</b>",
     ]
-    lines.extend(f"• {escape_html(line)}" for line in describe_schedule())
+    lines.extend(f"• {escape_html(line)}" for line in describe_schedule(settings))
     if warnings:
         lines.extend(["", "<b>⚠️ Предупреждения:</b>"])
         lines.extend(f"• {escape_html(w)}" for w in warnings)
@@ -108,7 +108,7 @@ async def run_bot(env_file: str = ".env") -> None:
         warnings = await _check_channel(bot, settings)
         scheduler.start()
         logger.info("Планировщик запущен, задач: %s", len(scheduler.get_jobs()))
-        for line in describe_schedule():
+        for line in describe_schedule(settings):
             logger.info("  • %s", line)
 
         await _send_startup_message(bot, settings, scheduler, username=me.username, warnings=warnings)

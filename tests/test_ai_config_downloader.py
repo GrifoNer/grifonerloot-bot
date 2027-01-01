@@ -88,6 +88,64 @@ def test_load_settings_rejects_bad_admin(monkeypatch):
         load_settings(env_file=None)
 
 
+def test_load_settings_news_pipeline_vars(monkeypatch):
+    env = {
+        "BOT_TOKEN": "123:TEST",
+        "CHANNEL_ID": "@grifonerloot",
+        "ADMIN_ID": "42",
+        "YANDEX_GPT_API_KEY": "key",
+        "FOLDER_ID": "folder",
+        "NEWS_POLL_MINUTES": "20",
+        "NEWS_MIN_INTERVAL_MINUTES": "60",
+        "NEWS_MAX_AGE_HOURS": "6",
+        "NEWS_MAX_PER_DAY": "5",
+        "NEWS_QUIET_START": "22",
+        "NEWS_QUIET_END": "9",
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    settings = load_settings(env_file=None)
+    assert settings.news_poll_minutes == 20
+    assert settings.news_min_interval_minutes == 60
+    assert settings.news_max_age_hours == 6
+    assert settings.news_max_per_day == 5
+    assert settings.news_quiet_start == 22
+    assert settings.news_quiet_end == 9
+
+
+def test_news_pipeline_defaults():
+    settings = make_settings()
+    assert settings.news_poll_minutes == 15
+    assert settings.news_min_interval_minutes == 45
+    assert settings.news_max_age_hours == 12
+    assert settings.news_max_per_day == 8
+    assert settings.news_quiet_start == 23
+    assert settings.news_quiet_end == 8
+
+
+def test_load_settings_rejects_bad_news_values(monkeypatch):
+    base = {
+        "BOT_TOKEN": "123:TEST",
+        "CHANNEL_ID": "@grifonerloot",
+        "ADMIN_ID": "42",
+        "YANDEX_GPT_API_KEY": "key",
+        "FOLDER_ID": "folder",
+    }
+    for name, value in base.items():
+        monkeypatch.setenv(name, value)
+    for env_name, bad_value in (
+        ("NEWS_POLL_MINUTES", "0"),
+        ("NEWS_MAX_PER_DAY", "0"),
+        ("NEWS_QUIET_START", "24"),
+        ("NEWS_QUIET_END", "-1"),
+    ):
+        monkeypatch.setenv(env_name, bad_value)
+        with pytest.raises(ConfigError) as exc:
+            load_settings(env_file=None)
+        assert env_name in str(exc.value)
+        monkeypatch.delenv(env_name, raising=False)
+
+
 def test_load_settings_rejects_bad_timezone(monkeypatch):
     env = {
         "BOT_TOKEN": "123:TEST",

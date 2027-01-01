@@ -108,6 +108,37 @@ class Storage:
     async def published_keys(self, kind: str) -> set[str]:
         return set((self._state["published"].get(kind) or {}).keys())
 
+    async def recent_titles(self, kinds: tuple[str, ...] | None = None, per_kind: int = 120) -> list[str]:
+        """Заголовки последних публикаций — для нечёткой проверки дублей между источниками."""
+        selected = kinds or ("news", "global", "breaking", "tg")
+        titles: list[str] = []
+        for kind in selected:
+            bucket = self._state["published"].get(kind) or {}
+            for entry in list(bucket.values())[-per_kind:]:
+                title = str(entry.get("title") or "").strip()
+                if title:
+                    titles.append(title)
+        return titles
+
+    async def last_published_at(self, kind: str) -> datetime | None:
+        """Время последней публикации указанного типа (UTC) или None."""
+        bucket = self._state["published"].get(kind) or {}
+        latest: datetime | None = None
+        for entry in bucket.values():
+            raw = entry.get("published_at")
+            if not raw:
+                continue
+            try:
+                parsed = datetime.fromisoformat(str(raw))
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.astimezone(timezone.utc)
+            if latest is None or parsed > latest:
+                latest = parsed
+        return latest
+
     # ------------------------------------------------------------------ discounts
     async def discounts_snapshot(self) -> dict[str, dict[str, Any]]:
         return copy.deepcopy(self._state.get("discounts") or {})

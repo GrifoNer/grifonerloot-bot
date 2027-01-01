@@ -1,5 +1,7 @@
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -11,6 +13,7 @@ from bot.storage import Storage
 
 CHANNEL = "@grifonerloot"
 ADMIN = 42
+MSK = ZoneInfo("Europe/Moscow")
 JPEG = b"\xff\xd8\xff" + b"0" * 100
 
 
@@ -100,15 +103,38 @@ def patch_download(monkeypatch, result=JPEG):
 
 
 # ------------------------------------------------------------------ news
+LONG_SUMMARY = (
+    "Подробное описание события из игровой индустрии: студия показала новый трейлер, "
+    "раскрыла дату выхода и особенности геймплея."
+)
+
+
+def patch_news(monkeypatch, items, article_text="", og_image=None):
+    async def fake_get_fresh_news(client, **kwargs):
+        return list(items)
+
+    async def fake_fetch_article(client, item):
+        return article_text, og_image
+
+    monkeypatch.setattr(publisher_mod.sources, "get_fresh_news", fake_get_fresh_news)
+    monkeypatch.setattr(publisher_mod.sources, "fetch_article_content", fake_fetch_article)
+
+
+def _news_item(**overrides) -> NewsItem:
+    data = dict(
+        title="Новость дня",
+        summary=LONG_SUMMARY,
+        link="https://dtf.ru/games/1",
+        image="https://img/1.jpg",
+        source="dtf",
+    )
+    data.update(overrides)
+    return NewsItem(**data)
+
+
 def test_news_photo_caption_tag_no_buttons_and_dedup(tmp_path, monkeypatch):
-    item = NewsItem(title="Новость дня", summary="Описание", link="https://dtf.ru/games/1", image="https://img/1.jpg")
-    calls = {"fetches": 0}
-
-    async def fake_get_dtf(client, limit=8):
-        calls["fetches"] += 1
-        return [item]
-
-    monkeypatch.setattr(publisher_mod.sources, "get_dtf_news", fake_get_dtf)
+    item = _news_item()
+    patch_news(monkeypatch, [item])
     patch_download(monkeypatch)
     pub, bot, storage = make_publisher(tmp_path, monkeypatch)
 
@@ -131,12 +157,8 @@ def test_news_photo_caption_tag_no_buttons_and_dedup(tmp_path, monkeypatch):
 
 
 def test_news_long_text_sent_as_photo_plus_message(tmp_path, monkeypatch):
-    item = NewsItem(title="Длинная новость", summary="Описание", link="https://dtf.ru/games/2", image="https://img/2.jpg")
-
-    async def fake_get_dtf(client, limit=8):
-        return [item]
-
-    monkeypatch.setattr(publisher_mod.sources, "get_dtf_news", fake_get_dtf)
+    item = _news_item(title="Длинная новость", link="https://dtf.ru/games/2", image="https://img/2.jpg")
+    patch_news(monkeypatch, [item])
     patch_download(monkeypatch)
     ai = FakeAI(news="Очень длинный текст новости. " * 80)
     pub, bot, storage = make_publisher(tmp_path, monkeypatch, ai=ai)
@@ -155,12 +177,8 @@ def test_news_long_text_sent_as_photo_plus_message(tmp_path, monkeypatch):
 
 
 def test_news_dry_run_goes_to_admin_and_does_not_write_history(tmp_path, monkeypatch):
-    item = NewsItem(title="Черновик", summary="Описание", link="https://dtf.ru/games/3", image=None)
-
-    async def fake_get_dtf(client, limit=8):
-        return [item]
-
-    monkeypatch.setattr(publisher_mod.sources, "get_dtf_news", fake_get_dtf)
+    item = _news_item(title="Черновик", link="https://dtf.ru/games/3", image=None)
+    patch_news(monkeypatch, [item])
     pub, bot, storage = make_publisher(tmp_path, monkeypatch)
 
     result = run(pub.publish_news(dry_run=True))
@@ -173,10 +191,10 @@ def test_news_dry_run_goes_to_admin_and_does_not_write_history(tmp_path, monkeyp
 
 
 def test_news_error_is_reported_to_admin(tmp_path, monkeypatch):
-    async def failing_get_dtf(client, limit=8):
+    async def failing_get_fresh_news(client, **kwargs):
         raise RuntimeError("источник упал")
 
-    monkeypatch.setattr(publisher_mod.sources, "get_dtf_news", failing_get_dtf)
+    monkeypatch.setattr(publisher_mod.sources, "get_fresh_news", failing_get_fresh_news)
     pub, bot, _ = make_publisher(tmp_path, monkeypatch)
 
     result = run(pub.publish_news())
@@ -188,24 +206,111 @@ def test_news_error_is_reported_to_admin(tmp_path, monkeypatch):
     assert "источник упал" in messages[0]["text"]
 
 
-def test_news_ai_failure_uses_fallback_and_notifies_admin(tmp_path, monkeypatch):
-    item = NewsItem(title="Заголовок", summary="Подробное описание новости", link="https://dtf.ru/games/4", image=None)
-
-    async def fake_get_dtf(client, limit=8):
-        return [item]
-
-    monkeypatch.setattr(publisher_mod.sources, "get_dtf_news", fake_get_dtf)
+def test_news_ai_failure_does_not_publish_fallback_and_notifies_admin(tmp_path, monkeypatch):
+    item = _news_item(title="Заголовок", link="https://dtf.ru/games/4", image=None)
+    patch_news(monkeypatch, [item])
     ai = FakeAI(news=None)
     pub, bot, storage = make_publisher(tmp_path, monkeypatch, ai=ai)
 
     result = run(pub.publish_news())
-    assert result.status == "published"
+    assert result.status == "skipped"
+    assert len(bot.calls_of("send_photo")) == 0
+    assert len(bot.calls_of("send_message")) == 1  # только уведомление админу, без поста
+    assert bot.calls_of("send_message")[0]["chat_id"] == ADMIN
+    assert "YandexGPT" in bot.calls_of("send_message")[0]["text"]
+    assert run(storage.is_published("news", item.key)) is False
+
+
+def test_news_copied_from_source_is_rejected(tmp_path, monkeypatch):
+    item = _news_item(title="Valve анонсировала новую игру", link="https://dtf.ru/games/5", image=None)
+    copied = (
+        "Valve анонсировала новую игру. Подробное описание события из игровой индустрии: "
+        "студия показала новый трейлер, раскрыла дату выхода и особенности геймплея."
+    )
+    patch_news(monkeypatch, [item], article_text=item.summary)
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch, ai=FakeAI(news=copied))
+
+    result = run(pub.publish_news())
+    assert result.status == "skipped"
+    assert len(bot.calls_of("send_photo")) == 0
     messages = bot.calls_of("send_message")
-    assert any(m["chat_id"] == ADMIN and "YandexGPT" in m["text"] for m in messages)
-    channel_messages = [m for m in messages if m["chat_id"] == CHANNEL]
-    assert len(channel_messages) == 1
-    assert "Заголовок" in channel_messages[0]["text"]
-    assert channel_messages[0]["text"].endswith("@grifonerloot")
+    assert len(messages) == 1
+    assert messages[0]["chat_id"] == ADMIN
+    assert "похож на источник" in messages[0]["text"]
+    assert not run(storage.is_published("news", item.key))
+
+
+def test_news_skips_too_short_source_and_picks_next_candidate(tmp_path, monkeypatch):
+    short = _news_item(title="Короткая", summary="Мало", link="https://dtf.ru/games/6", image=None)
+    ok = _news_item(title="Нормальная новость", link="https://dtf.ru/games/7", image=None)
+    patch_news(monkeypatch, [short, ok])
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch)
+
+    result = run(pub.publish_news())
+    assert result.status == "published"
+    assert result.title == "Нормальная новость"
+    assert run(storage.is_published("news", ok.key)) is True
+    assert run(storage.is_published("news", short.key)) is False
+
+
+def test_news_skips_title_similar_to_already_published(tmp_path, monkeypatch):
+    old = _news_item(title="Valve анонсировала новую игру", link="https://dtf.ru/games/8", image=None)
+    duplicate = _news_item(
+        title="Анонс новой игры от Valve", summary=LONG_SUMMARY, link="https://stopgame.ru/newsdata/9", image=None
+    )
+    patch_news(monkeypatch, [duplicate])
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch)
+    run(storage.mark_published("news", old.key, old.title))
+
+    result = run(pub.publish_news())
+    assert result.status == "skipped"
+    assert len(bot.calls_of("send_photo")) == 0
+    assert len(bot.calls_of("send_message")) == 0
+
+
+def test_scheduled_news_quiet_hours_and_interval_and_daily_limit(tmp_path, monkeypatch):
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch)
+    item = _news_item(image=None)
+    patch_news(monkeypatch, [item])
+
+    # Тихие часы
+    monkeypatch.setattr(pub, "_now_local", lambda: datetime(2027, 1, 1, 2, 30, tzinfo=MSK))
+    result = run(pub.publish_news(scheduled=True))
+    assert result.status == "skipped"
+    assert "тихие часы" in result.detail
+    assert len(bot.calls_of("send_message")) == 0
+
+    # В рабочее время публикуем
+    monkeypatch.setattr(pub, "_now_local", lambda: datetime(2027, 1, 1, 10, 0, tzinfo=MSK))
+    result = run(pub.publish_news(scheduled=True))
+    assert result.status == "published"
+
+    # Слишком рано для следующей
+    monkeypatch.setattr(pub, "_now_local", lambda: datetime(2027, 1, 1, 10, 10, tzinfo=MSK))
+    result = run(pub.publish_news(scheduled=True))
+    assert result.status == "skipped"
+    assert "слишком рано" in result.detail
+
+    # Ручной запуск игнорирует тихие часы и интервал, но не дневной лимит
+    second = _news_item(title="Вторая новость", link="https://dtf.ru/games/2", image=None)
+    patch_news(monkeypatch, [second])
+    result = run(pub.publish_news(scheduled=False))
+    assert result.status == "published"
+
+
+def test_scheduled_news_respects_daily_limit(tmp_path, monkeypatch):
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch)
+    settings = make_settings(news_max_per_day=1, news_min_interval_minutes=0)
+    pub.settings = settings
+    item = _news_item(image=None)
+    patch_news(monkeypatch, [item])
+    run(storage.mark_published("news", "старая", "Старая новость"))
+
+    today_noon = datetime.now(MSK).replace(hour=12, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(pub, "_now_local", lambda: today_noon)
+    result = run(pub.publish_news(scheduled=True))
+    assert result.status == "skipped"
+    assert "дневной лимит" in result.detail
 
 
 # ------------------------------------------------------------------ memes
@@ -532,7 +637,7 @@ def test_weekly_report_goes_only_to_admin_and_tracks_growth(tmp_path, monkeypatc
     first = messages[0]["text"]
     assert "Подписчики:</b> 150" in first
     assert "нет данных" in first
-    assert "Новости DTF: 1" in first
+    assert "Свежие новости: 1" in first
     assert "Срочные новости: 2" in first
     assert "Скидки: 1" in first
     assert "GrifoNer Loot" in first

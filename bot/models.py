@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .text_utils import normalize_key, normalize_url
 
@@ -15,6 +16,9 @@ class NewsItem:
     image: str | None = None
     source: str = ""
     dedup_key: str | None = None
+    published_at: datetime | None = None
+    full_text: str = ""
+    score: float = 0.0
 
     @property
     def key(self) -> str:

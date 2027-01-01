@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,49 +22,59 @@ def _line(text: str = "") -> None:
     print(text)
 
 
+def _age(published_at: datetime | None, now: datetime) -> str:
+    if published_at is None:
+        return "нет даты"
+    minutes = max(0, int((now - published_at).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} мин. назад"
+    return f"{minutes // 60} ч. {minutes % 60} мин. назад"
+
+
 async def main() -> int:
+    now = datetime.now(timezone.utc)
     _line("=" * 72)
     _line("ПРОВЕРКА ИСТОЧНИКОВ (без публикации в канал)")
     _line("=" * 72)
 
     async with HttpClient() as client:
-        # ---------------- DTF
-        _line("\n📰 DTF RSS (новости):")
-        try:
-            news = await sources.get_dtf_news(client, limit=6)
-            _line(f"  Найдено: {len(news)}")
-            for item in news[:3]:
-                _line(f"   • {item.title[:90]}")
-                _line(f"     фото: {'да' if item.image else 'нет'} | {item.link[:80]}")
-            breaking = sources.select_breaking_candidates(news)
-            _line(f"  Кандидатов в срочные: {len(breaking)}")
-            for item in breaking[:2]:
-                _line(f"   ⚡ {item.title[:90]}")
-        except Exception as exc:  # noqa: BLE001
-            _line(f"  ❌ Ошибка: {exc}")
-
-        # ---------------- Мировые новости (Reddit + резервные RSS)
-        _line("\n🌍 Мировые новости (r/Games, при недоступности — резервные RSS):")
-        try:
-            reddit = await sources.get_global_news(client, limit=5)
-            _line(f"  Найдено: {len(reddit)}")
-            for item in reddit[:3]:
-                _line(f"   • [{item.source}] {item.title[:90]}")
-                _line(f"     фото: {'да' if item.image else 'нет'} | {item.link[:80]}")
-        except Exception as exc:  # noqa: BLE001
-            _line(f"  ❌ Ошибка: {exc}")
-
-        # ---------------- Telegram channels
-        _line("\n📱 Telegram-каналы:")
-        for channel in ("igromania", "playground_ru", "steam_news_ru"):
+        # ---------------- Ленты новостей по отдельности
+        _line("\n📰 Свежие новости — ленты по отдельности:")
+        for feed in sources.NEWS_FEEDS:
             try:
-                items = await sources.get_telegram_news(client, channel, limit=2)
-                _line(f"  @{channel}: постов {len(items)}")
-                for item in items[:1]:
-                    _line(f"   • {item.title[:90]}")
-                    _line(f"     фото: {'да' if item.image else 'нет'} | {item.link}")
+                items = await sources._fetch_feed_items(client, feed, 8)
+                fresh = [item for item in items if item.published_at]
+                newest = max((item.published_at for item in fresh if item.published_at), default=None)
+                _line(f"  {feed.name}: записей {len(items)}, с датой {len(fresh)}, свежайшая: {_age(newest, now)}")
+                for item in fresh[:2]:
+                    mark = "⏭" if sources.is_low_value_news(item) else "•"
+                    _line(f"   {mark} [{_age(item.published_at, now)}] {item.title[:80]}")
+                    _line(f"       фото: {'да' if item.image else 'нет'} | {item.link[:80]}")
             except Exception as exc:  # noqa: BLE001
-                _line(f"  @{channel}: ❌ {exc}")
+                _line(f"  {feed.name}: ❌ {exc}")
+
+        # ---------------- Итоговый отбор
+        _line("\n🏆 Итоговый список свежих кандидатов (как для публикации):")
+        try:
+            news = await sources.get_fresh_news(client, max_age_hours=12, limit=10)
+            _line(f"  Кандидатов: {len(news)}")
+            for item in news:
+                _line(
+                    f"   • [{item.source}] {item.title[:85]}\n"
+                    f"     {_age(item.published_at, now)} | score={item.score} | "
+                    f"фото: {'да' if item.image else 'нет'}"
+                )
+            _line("\n📄 Проверка полного текста статей (первые 3):")
+            for item in news[:3]:
+                text, image = await sources.fetch_article_content(client, item)
+                _line(
+                    f"   • [{item.source}] {item.title[:60]}: текста {len(text)} симв., "
+                    f"og:image {'есть' if image else 'нет'}"
+                )
+                if text:
+                    _line(f"     {text[:160].replace(chr(10), ' ')}…")
+        except Exception as exc:  # noqa: BLE001
+            _line(f"  ❌ Ошибка: {exc}")
 
         # ---------------- Steam discounts
         _line("\n💸 Steam скидки:")
@@ -95,17 +106,6 @@ async def main() -> int:
                 _line(f"     фото: {'да' if game.image else 'нет'}")
             if not games:
                 _line("  (сейчас активных раздач нет — это нормально)")
-        except Exception as exc:  # noqa: BLE001
-            _line(f"  ❌ Ошибка: {exc}")
-
-        # ---------------- Memes
-        _line("\n😂 Мемы (meme-api):")
-        try:
-            memes = await sources.get_memes(client, attempts=4)
-            _line(f"  Получено: {len(memes)}")
-            for meme in memes[:3]:
-                _line(f"   • {meme.title[:80]}")
-                _line(f"     {meme.image[:90]}")
         except Exception as exc:  # noqa: BLE001
             _line(f"  ❌ Ошибка: {exc}")
 

@@ -1,9 +1,11 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from apscheduler.triggers.interval import IntervalTrigger
+
 from bot import fallbacks, polls, prompts
 from bot.models import DiscountItem, FreeGameItem, MemeItem, NewsItem
-from bot.schedule import JOB_SPECS, JOB_SPECS_BY_ID
+from bot.schedule import JOB_SPECS, JOB_SPECS_BY_ID, describe_schedule
 
 MSK = ZoneInfo("Europe/Moscow")
 
@@ -16,36 +18,52 @@ def _next(spec_id: str, start: datetime) -> datetime:
 
 
 def test_schedule_expected_jobs():
+    # Мемы, пересказ Telegram-каналов, Reddit-дайджест и отдельные «срочные» слоты
+    # убраны из авто-расписания: свежие новости теперь ловит частый опрос лент.
     assert {spec.job_id for spec in JOB_SPECS} == {
         "news",
-        "global",
-        "memes",
-        "tg",
         "free_games",
         "report",
         "discounts",
         "poll",
-        "breaking",
     }
+
+
+def test_news_job_is_frequent_interval():
+    spec = JOB_SPECS_BY_ID["news"]
+    trigger = spec.trigger("Europe/Moscow")
+    assert isinstance(trigger, IntervalTrigger)
+    assert trigger.interval.total_seconds() == 15 * 60
+    assert spec.interval_minutes == 15
 
 
 def test_schedule_next_fire_times():
     friday_10 = datetime(2027, 1, 1, 10, 0, tzinfo=MSK)  # пятница
-    assert _next("news", friday_10) == datetime(2027, 1, 1, 12, 0, tzinfo=MSK)
-    assert _next("global", friday_10) == datetime(2027, 1, 1, 14, 0, tzinfo=MSK)
-    assert _next("memes", friday_10) == datetime(2027, 1, 1, 15, 0, tzinfo=MSK)
-    assert _next("tg", friday_10) == datetime(2027, 1, 1, 16, 0, tzinfo=MSK)
     assert _next("report", friday_10) == datetime(2027, 1, 1, 18, 0, tzinfo=MSK)
-    assert _next("free_games", friday_10) == datetime(2027, 1, 7, 18, 0, tzinfo=MSK)
+    assert _next("free_games", friday_10) == datetime(2027, 1, 1, 10, 10, tzinfo=MSK)
     assert _next("discounts", friday_10) == datetime(2027, 1, 1, 19, 0, tzinfo=MSK)
     assert _next("poll", friday_10) == datetime(2027, 1, 1, 20, 0, tzinfo=MSK)
-    assert _next("breaking", friday_10) == datetime(2027, 1, 1, 10, 5, tzinfo=MSK)
 
 
-def test_breaking_avoids_main_post_minutes():
-    # :05/:35 не пересекаются с основным расписанием (все основные посты в :00)
-    spec = JOB_SPECS_BY_ID["breaking"]
-    assert spec.trigger_kwargs == {"minute": "5,35"}
+def test_describe_schedule_mentions_news_limits():
+    from bot.config import Settings
+
+    settings = Settings(
+        bot_token="1:T",
+        channel_id="@c",
+        admin_id=1,
+        yandex_api_key="k",
+        yandex_folder_id="f",
+        news_poll_minutes=20,
+        news_min_interval_minutes=30,
+        news_max_per_day=6,
+        news_quiet_start=22,
+        news_quiet_end=9,
+    )
+    lines = describe_schedule(settings)
+    assert any("Каждые 20 мин." in line and "6/день" in line and "30 мин." in line for line in lines)
+    assert any("22:00–09:00" in line for line in lines)
+    assert not any("мем" in line.lower() for line in lines)
 
 
 def test_prompts_contain_lengths_and_no_share_bait():
@@ -73,6 +91,20 @@ def test_prompts_contain_lengths_and_no_share_bait():
     news_system, news_user = prompts.build_news_prompt(news)
     assert "150–250" in news_system
     assert "Заголовок" in news_user and "Описание" in news_user
+    assert "своими словами" in news_system
+    assert "не копируй" in news_system.lower()
+
+    # Полный текст статьи передаётся в промпт и не теряется
+    full_news = NewsItem(
+        title="Заголовок",
+        summary="Краткое описание",
+        link="https://example.com",
+        full_text="Полный текст статьи с подробностями события.",
+    )
+    _, full_user = prompts.build_news_prompt(full_news)
+    assert "Полный текст статьи с подробностями события." in full_user
+    strict_system, _ = prompts.build_news_prompt(full_news, strict_rewrite=True)
+    assert "слишком близка" in strict_system
 
     breaking_system, _ = prompts.build_breaking_prompt(news)
     assert "80–120" in breaking_system

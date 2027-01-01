@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,8 @@ from .text_utils import (
     escape_html,
     escape_html_attr,
     escaped_prefix,
+    is_too_similar,
+    titles_similar,
     truncate_text,
 )
 
@@ -36,6 +38,8 @@ CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
 DISCOUNT_MAX_ATTEMPTS = 12
 NEWS_IMAGE_TRIES = 4
+NEWS_CANDIDATE_ATTEMPTS = 6
+NEWS_MIN_SOURCE_CHARS = 40
 
 
 @dataclass(slots=True)
@@ -75,6 +79,8 @@ class Publisher:
         self.ai = ai
         self._publish_lock = asyncio.Lock()
         self._notify_times: dict[str, datetime] = {}
+        self._last_scheduled_news_at: datetime | None = None
+        self._scheduled_dry_news_times: list[datetime] = []
         tag_name = settings.channel_tag.lstrip("@") or "grifonerloot"
         self.channel_url = f"https://t.me/{tag_name}"
 
@@ -123,6 +129,22 @@ class Publisher:
             "Проверьте баланс/ключ YandexGPT и логи."
         )
         await self._notify_admin(text, key=f"ai:{kind}", cooldown=1200)
+
+    async def _notify_news_ai_failure(self, title: str) -> None:
+        text = (
+            "⚠️ <b>YandexGPT не написал новость</b>\n"
+            f"Кандидат «{escape_html(truncate_text(title, 200))}» пропущен — копировать текст источника без переработки бот не будет. "
+            "Проверьте баланс/ключ YandexGPT и логи."
+        )
+        await self._notify_admin(text, key="news_ai_fail", cooldown=900)
+
+    async def _notify_news_too_similar(self, title: str) -> None:
+        text = (
+            "⚠️ <b>Текст ИИ слишком похож на источник</b>\n"
+            f"Кандидат «{escape_html(truncate_text(title, 200))}» пропущен, чтобы не публиковать копию. "
+            "Бот попробует следующую свежую новость."
+        )
+        await self._notify_admin(text, key="news_similar", cooldown=900)
 
     async def send_admin_html(self, text_html: str) -> None:
         await self.bot.send_message(chat_id=self.settings.admin_id, text=text_html, parse_mode="HTML")
@@ -195,39 +217,158 @@ class Publisher:
             ai_text = fallbacks.fallback_breaking(item) if kind == "срочная новость" else fallbacks.fallback_news(item)
         return append_tag(escaped_prefix(ai_text, 2600), self.settings.channel_tag)
 
-    # ------------------------------------------------------------------ news (DTF)
-    async def publish_news(self, *, dry_run: bool = False, chat_id: int | str | None = None) -> PublishResult:
+    # ------------------------------------------------------------------ fresh news (агрегатор)
+    def _is_quiet_hours(self, now: datetime) -> bool:
+        start = self.settings.news_quiet_start
+        end = self.settings.news_quiet_end
+        if start == end:
+            return False
+        hour = now.hour
+        if start < end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    async def _auto_news_gate_reason(self, *, dry_run: bool, now: datetime) -> str | None:
+        """Проверяет ограничения автопубликации новостей (тихие часы, интервал, лимит в день)."""
+        if self._is_quiet_hours(now):
+            return (
+                f"тихие часы ({self.settings.news_quiet_start:02d}:00–"
+                f"{self.settings.news_quiet_end:02d}:00)"
+            )
+
+        min_interval = self.settings.news_min_interval_minutes
+        if min_interval > 0:
+            last: datetime | None = None
+            if not dry_run:
+                last = await self.storage.last_published_at("news")
+            if self._last_scheduled_news_at is not None and (
+                last is None or self._last_scheduled_news_at > last
+            ):
+                last = self._last_scheduled_news_at
+            if last is not None:
+                elapsed_min = (now.astimezone(timezone.utc) - last.astimezone(timezone.utc)).total_seconds() / 60
+                if elapsed_min < min_interval:
+                    return (
+                        f"слишком рано: с прошлой новости прошло {max(0, int(elapsed_min))} мин. "
+                        f"(минимум {min_interval})"
+                    )
+
+        max_per_day = self.settings.news_max_per_day
+        if dry_run:
+            today = now.date()
+            count = sum(1 for moment in self._scheduled_dry_news_times if moment.date() == today)
+        else:
+            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+            counts = await self.storage.published_counts_since(day_start.isoformat(timespec="seconds"))
+            count = counts.get("news", 0)
+        if count >= max_per_day:
+            return f"дневной лимит новостей ({max_per_day})"
+        return None
+
+    async def publish_news(
+        self,
+        *,
+        dry_run: bool = False,
+        chat_id: int | str | None = None,
+        scheduled: bool = False,
+    ) -> PublishResult:
         async with self._publish_lock:
-            return await self._guarded("news", self._publish_news, dry_run=dry_run, chat_id=chat_id)
+            return await self._guarded(
+                "news", self._publish_news, dry_run=dry_run, chat_id=chat_id, scheduled=scheduled
+            )
 
-    async def _publish_news(self, *, dry_run: bool = False, chat_id: int | str | None = None) -> PublishResult:
-        items = await sources.get_dtf_news(self.http, limit=8)
+    async def _publish_news(
+        self,
+        *,
+        dry_run: bool = False,
+        chat_id: int | str | None = None,
+        scheduled: bool = False,
+    ) -> PublishResult:
+        if scheduled:
+            reason = await self._auto_news_gate_reason(dry_run=dry_run, now=self._now_local())
+            if reason:
+                logger.info("Автопубликация новости пропущена: %s", reason)
+                return PublishResult("skipped", "news", detail=reason)
+
+        items = await sources.get_fresh_news(
+            self.http,
+            max_age_hours=self.settings.news_max_age_hours,
+        )
         if not items:
-            return PublishResult("skipped", "news", detail="DTF не вернул новостей")
+            return PublishResult("skipped", "news", detail="нет свежих новостей в лентах")
 
-        unseen: list[NewsItem] = []
+        published_titles = await self.storage.recent_titles()
+        candidates: list[NewsItem] = []
         for item in items:
             if await self.storage.is_published("news", item.key):
                 continue
             if await self.storage.is_published("breaking", item.key):
                 continue
-            unseen.append(item)
-        if not unseen:
-            return PublishResult("skipped", "news", detail="все новости DTF уже публиковались")
+            if any(titles_similar(item.title, title) for title in published_titles):
+                continue
+            candidates.append(item)
+        if not candidates:
+            return PublishResult("skipped", "news", detail="все свежие новости уже публиковались")
 
-        chosen, image = await self._choose_news_with_image(unseen, referer="https://dtf.ru/")
-        if chosen is None:
-            chosen = unseen[0]
-
-        ai_text = await self.ai.generate_news(chosen)
-        text_html = await self._build_news_text(chosen, ai_text, kind="новость")
         target = self._target(dry_run=dry_run, chat_id=chat_id)
-        await self._send_post(target, text_html, image, filename="news.jpg")
+        ai_failures = 0
+        for item in candidates[:NEWS_CANDIDATE_ATTEMPTS]:
+            article_text, og_image = await sources.fetch_article_content(self.http, item)
+            if article_text and len(article_text) > len(item.full_text):
+                item.full_text = article_text
+            if og_image and not item.image:
+                item.image = og_image
 
-        if not dry_run:
-            await self.storage.mark_published("news", chosen.key, chosen.title)
-        logger.info("Новость опубликована: %s (%s)", chosen.title, "с фото" if image else "без фото")
-        return PublishResult("published", "news", chosen.title, "с картинкой" if image else "без картинки")
+            source_material = "\n".join(
+                part for part in (item.title, item.summary, item.full_text) if part
+            ).strip()
+            if len(source_material) < NEWS_MIN_SOURCE_CHARS:
+                logger.info("Пропускаем новость «%s»: слишком мало данных для пересказа", item.title)
+                continue
+
+            ai_text = await self.ai.generate_news(item)
+            if not ai_text:
+                ai_failures += 1
+                await self._notify_news_ai_failure(item.title)
+                if ai_failures >= 2:
+                    break
+                continue
+
+            # Дополнительная страховка: даже если AI-клиент пропустил копию, не публикуем её
+            if is_too_similar(ai_text, source_material):
+                await self._notify_news_too_similar(item.title)
+                continue
+
+            image = (
+                await self._safe_download(item.image, referer=item.link or "https://dtf.ru/")
+                if item.image
+                else None
+            )
+            text_html = append_tag(escaped_prefix(ai_text, 2600), self.settings.channel_tag)
+            await self._send_post(target, text_html, image, filename="news.jpg")
+
+            if not dry_run:
+                await self.storage.mark_published("news", item.key, item.title)
+            if scheduled:
+                now_local = self._now_local()
+                self._last_scheduled_news_at = now_local.astimezone(timezone.utc)
+                if dry_run:
+                    self._scheduled_dry_news_times.append(now_local)
+                    self._scheduled_dry_news_times = self._scheduled_dry_news_times[-50:]
+            logger.info(
+                "Свежая новость опубликована: %s [%s] (%s)",
+                item.title,
+                item.source,
+                "с фото" if image else "без фото",
+            )
+            return PublishResult(
+                "published",
+                "news",
+                item.title,
+                f"источник: {item.source}, {'с картинкой' if image else 'без картинки'}",
+            )
+
+        return PublishResult("skipped", "news", detail="не удалось подготовить оригинальный текст свежей новости")
 
     # ------------------------------------------------------------------ global news (Reddit)
     async def publish_global(self, *, dry_run: bool = False, chat_id: int | str | None = None) -> PublishResult:
@@ -631,7 +772,7 @@ class Publisher:
 
         lines.extend(["", f"📝 <b>Канал:</b> {escape_html(chat.title or self.settings.channel_id)}", "", "🗂 <b>Постов за неделю:</b>"])
         labels = {
-            "news": "Новости DTF",
+            "news": "Свежие новости",
             "global": "Мировые новости",
             "breaking": "Срочные новости",
             "memes": "Мемы",

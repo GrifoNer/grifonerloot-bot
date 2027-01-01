@@ -19,21 +19,13 @@ logger = logging.getLogger(__name__)
 
 POST_ALIASES: dict[str, str] = {
     "news": "publish_news",
-    "global": "publish_global",
-    "global_news": "publish_global",
-    "world": "publish_global",
-    "memes": "publish_memes",
-    "meme": "publish_memes",
-    "tg": "publish_tg",
-    "tg_news": "publish_tg",
+    "fresh": "publish_news",
     "discounts": "publish_discounts",
     "discount": "publish_discounts",
     "sale": "publish_discounts",
     "free": "publish_free_games",
     "free_games": "publish_free_games",
     "epic": "publish_free_games",
-    "breaking": "check_breaking",
-    "breaking_news": "check_breaking",
     "poll": "send_weekly_poll",
     "report": "send_weekly_report",
 }
@@ -45,13 +37,9 @@ ADMIN_HELP = """<b>Команды администратора</b>
 /preview &lt;тип&gt; — сгенерировать пост и прислать вам в личку (без публикации)
 
 <b>Типы постов</b>
-<code>news</code> — новости DTF
-<code>global</code> — мировые новости (r/Games)
-<code>memes</code> — мемы
-<code>tg</code> — новости из Telegram-каналов
+<code>news</code> — свежая новость из игровых лент (с пересказом ИИ)
 <code>discounts</code> — скидки Steam
 <code>free</code> — бесплатные игры Epic Games
-<code>breaking</code> — срочные новости
 <code>poll</code> — еженедельный опрос
 <code>report</code> — еженедельный отчёт
 
@@ -61,12 +49,12 @@ ADMIN_HELP = """<b>Команды администратора</b>
 /report — полный отчёт с сохранением статистики
 /help — эта справка
 
-Например: <code>/preview discounts</code> или <code>/post_now news</code>
+Например: <code>/preview news</code> или <code>/post_now discounts</code>
 """
 
 
 def _types_help() -> str:
-    return ", ".join(sorted({"news", "global", "memes", "tg", "discounts", "free", "breaking", "poll", "report"}))
+    return ", ".join(sorted(set(POST_ALIASES)))
 
 
 def _result_line(result: PublishResult) -> str:
@@ -96,7 +84,7 @@ def setup_handlers(
         else:
             await message.answer(
                 "Привет! Я бот-автопостер игрового канала @grifonerloot. "
-                "Новости, скидки, мемы, раздачи и срочные новости выходят автоматически."
+                "Свежие новости, скидки и бесплатные раздачи выходят автоматически."
             )
 
     @dp.message(Command("help"))
@@ -120,6 +108,8 @@ def setup_handlers(
             f"Часовой пояс: {escape_html(settings.timezone)}",
             f"Канал: <code>{escape_html(settings.channel_id)}</code>",
             f"Админ: <code>{settings.admin_id}</code>",
+            f"Новости: каждые {settings.news_poll_minutes} мин., интервал {settings.news_min_interval_minutes} мин., "
+            f"до {settings.news_max_per_day}/день, тихие часы {settings.news_quiet_start:02d}:00–{settings.news_quiet_end:02d}:00",
             "",
             "<b>Ближайшие запуски:</b>",
         ]

@@ -1,0 +1,284 @@
+import asyncio
+from datetime import datetime, timezone
+
+from bot import sources
+from bot.ai import AIClient
+from bot.models import NewsItem
+from bot.text_utils import is_too_similar, similarity_ratio, titles_similar
+
+NOW = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
+LONG_DESCRIPTION = (
+    "Подробное описание события из игровой индустрии: разработчики показали трейлер, "
+    "раскрыли дату выхода и рассказали об особенностях геймплея."
+)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def _rss(items: list[tuple[str, str, str, str]]) -> str:
+    body = "".join(
+        f"<item><title>{title}</title><link>{link}</link>"
+        f"<description><![CDATA[{desc}]]></description><pubDate>{date}</pubDate></item>"
+        for title, link, desc, date in items
+    )
+    return f'<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>{body}</channel></rss>'
+
+
+class FakeHttp:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    async def get_text(self, url, **kwargs):
+        self.calls.append(url)
+        result = self.routes.get(url, "")
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def post_json(self, url, payload, **kwargs):
+        result = self.routes["ai"].pop(0)
+        return {"result": {"alternatives": [{"message": {"text": result}}]}}
+
+
+def test_parse_generic_feed_reads_publication_date_and_cleans_summary():
+    xml = _rss(
+        [
+            (
+                "Свежая новость",
+                "https://example.com/1",
+                "<p>Текст новости.</p> Читать дальше →",
+                "Fri, 01 Jan 2027 12:00:00 +0300",
+            )
+        ]
+    )
+    items = sources.parse_generic_feed(xml, source="stopgame", limit=5)
+    assert len(items) == 1
+    item = items[0]
+    assert item.summary == "Текст новости."
+    assert item.published_at == datetime(2027, 1, 1, 9, 0, tzinfo=timezone.utc)
+
+
+def test_get_fresh_news_filters_old_and_noise_and_dedups_clusters():
+    dtf_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "dtf")
+    stopgame_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "stopgame")
+    igromania_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "igromania")
+
+    routes = {
+        dtf_url: _rss(
+            [
+                (
+                    "Valve анонсировала новую игру",
+                    "https://dtf.ru/games/1",
+                    LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 12:00:00 +0300",
+                ),
+                (
+                    "Итоги года 2026 в играх",
+                    "https://dtf.ru/games/2",
+                    "Подборка лучших игр года.",
+                    "Fri, 01 Jan 2027 12:10:00 +0300",
+                ),
+                (
+                    "Очень старая новость",
+                    "https://dtf.ru/games/3",
+                    LONG_DESCRIPTION,
+                    "Thu, 31 Dec 2026 10:00:00 +0300",
+                ),
+            ]
+        ),
+        stopgame_url: _rss(
+            [
+                (
+                    "Анонс новой игры от Valve — трейлер",
+                    "https://stopgame.ru/newsdata/1",
+                    "Другой текст про ту же игру: " + LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 12:05:00 +0300",
+                )
+            ]
+        ),
+        igromania_url: _rss(
+            [
+                (
+                    "Студия X показала геймплей кооперативного шутера",
+                    "https://www.igromania.ru/news/1",
+                    "Свежие подробности кооперативного шутера.",
+                    "Fri, 01 Jan 2027 12:20:00 +0300",
+                )
+            ]
+        ),
+    }
+    http = FakeHttp(routes)
+
+    news = run(sources.get_fresh_news(http, max_age_hours=12, now=NOW))
+    titles = [item.title for item in news]
+    assert not any("Итоги года" in title for title in titles)
+    assert not any("Очень старая" in title for title in titles)
+    # Дубликат про анонс Valve из двух изданий склеен в одну новость
+    assert sum(1 for title in titles if "Valve" in title) == 1
+    assert "Студия X показала геймплей кооперативного шутера" in titles
+    # Оценка свежести проставлена, свежие выше старых
+    assert all(item.score > 0 for item in news)
+    assert news == sorted(news, key=lambda it: it.score, reverse=True)
+
+
+def test_get_fresh_news_skips_failed_feed():
+    dtf_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "dtf")
+    good = _rss(
+        [
+            (
+                "Новость из DTF",
+                "https://dtf.ru/games/10",
+                LONG_DESCRIPTION,
+                "Fri, 01 Jan 2027 12:00:00 +0300",
+            )
+        ]
+    )
+    routes = {feed.url: RuntimeError("лента упала") for feed in sources.NEWS_FEEDS}
+    routes[dtf_url] = good
+    news = run(sources.get_fresh_news(FakeHttp(routes), max_age_hours=12, now=NOW))
+    assert [item.title for item in news] == ["Новость из DTF"]
+
+
+def test_extract_article_text_from_article_and_og_image():
+    body = "Разработчики представили новый трейлер игры и раскрыли дату выхода. " * 4
+    html_text = (
+        '<html><head>'
+        '<meta property="og:image" content="https://cdn.example.com/cover.jpg">'
+        '<meta property="og:description" content="Краткое описание для соцсетей.">'
+        f"</head><body><article><p>{body}</p><p>Второй абзац с подробностями.</p></article></body></html>"
+    )
+    text, image = sources.extract_article_text(html_text, source="stopgame")
+    assert "Разработчики представили новый трейлер" in text
+    assert "Второй абзац с подробностями." in text
+    assert image == "https://cdn.example.com/cover.jpg"
+
+
+def test_extract_article_text_handles_nested_divs_and_goha_body():
+    first = "Первый абзац новости с подробностями события и датами релиза."
+    second = "Второй абзац с дополнительными деталями для читателей канала."
+    html_text = (
+        '<html><head><meta property="og:image" content="https://images.goha.ru/cover.jpg"></head><body>'
+        '<div class="editor-body entry-article__article-body">'
+        '<div class="editor-body-image"><img src="https://images.goha.ru/cover.jpg"></div>'
+        f'<p class="editor-body-paragraph">{first}</p>'
+        f'<p class="editor-body-paragraph">{second}</p>'
+        "</div></body></html>"
+    )
+    text, image = sources.extract_article_text(html_text, source="goha")
+    assert first in text and second in text
+    assert image == "https://images.goha.ru/cover.jpg"
+
+
+def test_get_fresh_news_limits_dominance_of_one_source():
+    dtf_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "dtf")
+    goha_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "goha")
+    titles = [
+        "Skyrim получил мод с новыми локациями",
+        "Valve показала статистику продаж Steam Deck",
+        "Sony снизила цену PlayStation 5",
+        "Nintendo анонсировала Direct",
+        "CD Projekt рассказала о Ведьмаке",
+        "Microsoft добавила игры в Game Pass",
+    ]
+    goha_items = [
+        (
+            title,
+            f"https://www.goha.ru/news-{index}",
+            LONG_DESCRIPTION,
+            f"Fri, 01 Jan 2027 12:0{index}:00 +0300",
+        )
+        for index, title in enumerate(titles)
+    ]
+    routes = {
+        goha_url: _rss(goha_items),
+        dtf_url: _rss(
+            [
+                (
+                    "Valve анонсировала новую игру",
+                    "https://dtf.ru/games/1",
+                    LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 11:00:00 +0300",
+                )
+            ]
+        ),
+    }
+    news = run(sources.get_fresh_news(FakeHttp(routes), max_age_hours=12, limit=10, now=NOW))
+    assert sum(1 for item in news if item.source == "goha") == 4
+    assert any(item.source == "dtf" for item in news)
+
+
+def test_extract_article_text_uses_jsonld_article_body():
+    article_body = "Полный текст статьи из разметки JSON-LD. " * 6
+    html_text = (
+        '<html><head><script type="application/ld+json">'
+        '{"@type": "NewsArticle", "articleBody": "' + article_body + '"}'
+        "</script></head><body></body></html>"
+    )
+    text, image = sources.extract_article_text(html_text, source="3dnews")
+    assert "Полный текст статьи из разметки JSON-LD." in text
+    assert image is None
+
+
+def test_extract_article_text_falls_back_to_og_description():
+    html_text = (
+        '<html><head>'
+        '<meta property="og:description" content="Описание статьи, которого хватит для пересказа новости.">'
+        "</head><body></body></html>"
+    )
+    text, image = sources.extract_article_text(html_text, source="unknown")
+    assert text == "Описание статьи, которого хватит для пересказа новости."
+    assert image is None
+
+
+def test_title_similarity_and_copy_similarity_helpers():
+    assert titles_similar("Valve анонсировала новую игру", "Анонс новой игры от Valve")
+    assert titles_similar(
+        "Skyblivion выйдет 20 марта",
+        "Skyblivion выйдет 20 марта — смотрим новый видеодневник",
+    )
+    assert not titles_similar("Valve анонсировала новую игру", "CD Projekt показала новый трейлер Ведьмака")
+    assert similarity_ratio("текст", "текст") == 0.0
+    source = "Valve анонсировала новую игру. Подробное описание события из игровой индустрии: " + LONG_DESCRIPTION
+    assert is_too_similar(source, source)
+    assert not is_too_similar(
+        "Компания Valve готовит сюрприз: анонс состоялся, но детали пока держатся в секрете.",
+        source,
+    )
+
+
+def test_ai_client_retries_when_news_text_too_close_to_source():
+    source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
+    copied = source_material
+    original = (
+        "Компания Valve удивила фанатов: разработчики показали ролик, "
+        "назвали сроки и объяснили, чего ждать от проекта. Подробности обещают позже."
+    )
+    item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
+    http = FakeHttp({"ai": [copied, original]})
+    settings = type("S", (), {
+        "yandex_model_uri": "gpt://folder/yandexgpt-lite",
+        "yandex_temperature": 0.7,
+        "yandex_max_tokens": 800,
+        "yandex_api_key": "key",
+    })()
+    client = AIClient(http, settings)
+    text = run(client.generate_news(item))
+    assert text == original
+    assert len(http.routes["ai"]) == 0
+
+
+def test_ai_client_refuses_news_when_all_attempts_are_copies():
+    source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
+    item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
+    http = FakeHttp({"ai": [source_material, source_material]})
+    settings = type("S", (), {
+        "yandex_model_uri": "gpt://folder/yandexgpt-lite",
+        "yandex_temperature": 0.7,
+        "yandex_max_tokens": 800,
+        "yandex_api_key": "key",
+    })()
+    client = AIClient(http, settings)
+    assert run(client.generate_news(item)) is None

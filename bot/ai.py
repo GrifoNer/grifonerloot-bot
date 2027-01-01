@@ -9,7 +9,7 @@ from . import prompts
 from .config import Settings
 from .http import HttpClient, HttpError
 from .models import DiscountItem, FreeGameItem, MemeItem, NewsItem
-from .text_utils import clean_ai_text
+from .text_utils import clean_ai_text, is_too_similar
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,22 @@ class AIClient:
         return cleaned
 
     async def generate_news(self, item: NewsItem) -> str | None:
-        system, user = prompts.build_news_prompt(item)
-        return await self._generate(system, user)
+        source_material = "\n".join(part for part in (item.title, item.summary, item.full_text) if part)
+        for attempt in range(2):
+            system, user = prompts.build_news_prompt(item, strict_rewrite=attempt > 0)
+            text = await self._generate(system, user)
+            if not text:
+                return None
+            if is_too_similar(text, source_material):
+                logger.warning(
+                    "YandexGPT слишком близко пересказал источник (попытка %s): %s",
+                    attempt + 1,
+                    item.title,
+                )
+                continue
+            return text
+        logger.error("Не удалось получить оригинальный текст новости: %s", item.title)
+        return None
 
     async def generate_breaking(self, item: NewsItem) -> str | None:
         system, user = prompts.build_breaking_prompt(item)
