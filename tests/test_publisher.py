@@ -356,7 +356,7 @@ def _details(**overrides) -> SteamDetails:
         developers="Студия",
         screenshots=["https://cdn/s1.jpg", "https://cdn/s2.jpg", "https://cdn/s3.jpg"],
         type="game",
-        recommendations=500,
+        recommendations=5000,
         is_free=False,
     )
     data.update(overrides)
@@ -459,6 +459,32 @@ def test_discount_skips_unknown_game_without_rating_and_reviews(tmp_path, monkey
     result = run(pub.publish_discounts())
     assert result.status == "skipped"
     assert bot.calls == []
+
+
+def test_discount_skips_warhammer_small_games_and_tiny_discounts(tmp_path, monkeypatch):
+    warhammer = _discount("60", "Warhammer 40,000: Space Marine 2")
+    small = _discount("61", "Tiny Indie Game")
+    tiny_discount = _discount("62", "The Witcher 3")
+    tiny_discount.discount_percent = 10
+    good = _discount("63", "Zelda")
+
+    async def fake_get_discounts(client, limit=30):
+        return [warhammer, small, tiny_discount, good]
+
+    async def fake_get_details(client, app_id):
+        if app_id == "61":
+            return _details(meta=None, recommendations=20)
+        return _details(meta=94, recommendations=50000)
+
+    monkeypatch.setattr(publisher_mod.sources, "get_discounts", fake_get_discounts)
+    monkeypatch.setattr(publisher_mod.sources, "get_steam_details", fake_get_details)
+    patch_download(monkeypatch)
+    pub, bot, storage = make_publisher(tmp_path, monkeypatch)
+
+    result = run(pub.publish_discounts())
+    assert result.status == "published"
+    assert result.title == "Zelda"
+    assert set(run(storage.discounts_snapshot())) == {"63"}
 
 
 def test_discount_skips_when_fewer_than_two_images(tmp_path, monkeypatch):

@@ -177,6 +177,20 @@ def truncate_text(text: str, limit: int, ellipsis: str = "…") -> str:
     return candidate.rstrip() + ellipsis
 
 
+def trim_to_sentences(text: str, limit: int) -> str:
+    """Обрезает текст до последнего целого предложения в пределах limit символов."""
+    text = (text or "").strip()
+    if limit <= 0 or len(text) <= limit:
+        return text
+    window = text[: limit + 1]
+    ends = [match.end() for match in re.finditer(r"[.!?…](?=\s|$)", window)]
+    if ends:
+        end = ends[-1]
+        if end >= max(40, int(limit * 0.45)):
+            return text[:end].strip()
+    return truncate_text(text, limit)
+
+
 def fit_with_tag(text: str, tag: str, limit: int) -> str:
     """Обрезает текст и добавляет тег так, чтобы итоговая длина не превышала limit."""
     tag = (tag or "").strip()

@@ -62,11 +62,11 @@ class Settings:
     log_level: str = "INFO"
     # Автопубликация актуальных новостей
     news_poll_minutes: int = 15
-    news_min_interval_minutes: int = 45
+    news_min_interval_minutes: int = 210
     news_max_age_hours: int = 12
-    news_max_per_day: int = 8
+    news_max_per_day: int = 4
     news_quiet_start: int = 23
-    news_quiet_end: int = 8
+    news_quiet_end: int = 9
 
     @property
     def channel_chat_id(self) -> int | str:
@@ -128,11 +128,11 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         channel_tag = "@" + channel_tag
 
     news_poll_minutes = _env_int("NEWS_POLL_MINUTES", 15)
-    news_min_interval_minutes = _env_int("NEWS_MIN_INTERVAL_MINUTES", 45)
+    news_min_interval_minutes = _env_int("NEWS_MIN_INTERVAL_MINUTES", 210)
     news_max_age_hours = _env_int("NEWS_MAX_AGE_HOURS", 12)
-    news_max_per_day = _env_int("NEWS_MAX_PER_DAY", 8)
+    news_max_per_day = _env_int("NEWS_MAX_PER_DAY", 4)
     news_quiet_start = _env_int("NEWS_QUIET_START", 23)
-    news_quiet_end = _env_int("NEWS_QUIET_END", 8)
+    news_quiet_end = _env_int("NEWS_QUIET_END", 9)
     for name, value, minimum in (
         ("NEWS_POLL_MINUTES", news_poll_minutes, 1),
         ("NEWS_MIN_INTERVAL_MINUTES", news_min_interval_minutes, 0),

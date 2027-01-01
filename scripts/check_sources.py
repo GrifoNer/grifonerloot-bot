@@ -47,9 +47,18 @@ async def main() -> int:
                 newest = max((item.published_at for item in fresh if item.published_at), default=None)
                 _line(f"  {feed.name}: записей {len(items)}, с датой {len(fresh)}, свежайшая: {_age(newest, now)}")
                 for item in fresh[:2]:
-                    mark = "⏭" if sources.is_low_value_news(item) else "•"
+                    if sources.is_low_value_news(item):
+                        reason = "шум"
+                    elif not sources.is_interesting_news(item):
+                        reason = "не широкая тема"
+                    else:
+                        reason = ""
+                    mark = "⏭" if reason else "•"
                     _line(f"   {mark} [{_age(item.published_at, now)}] {item.title[:80]}")
-                    _line(f"       фото: {'да' if item.image else 'нет'} | {item.link[:80]}")
+                    _line(
+                        f"       фото: {'да' if item.image else 'нет'} | "
+                        f"{('отсев: ' + reason + ' | ') if reason else ''}{item.link[:80]}"
+                    )
             except Exception as exc:  # noqa: BLE001
                 _line(f"  {feed.name}: ❌ {exc}")
 
@@ -81,11 +90,12 @@ async def main() -> int:
         try:
             discounts = await sources.get_discounts(client, limit=30)
             _line(f"  Найдено скидок: {len(discounts)}")
-            for discount in sorted(discounts, key=lambda d: -d.discount_percent)[:5]:
+            for discount in sorted(discounts, key=lambda d: -d.discount_percent)[:8]:
                 details = await sources.get_steam_details(client, discount.app_id)
                 if details:
+                    ok = sources.is_popular_discount(discount.title, details)
                     _line(
-                        f"   • {discount.title[:50]} — -{discount.discount_percent}% "
+                        f"   {'✅' if ok else '⏭'} {discount.title[:50]} — -{discount.discount_percent}% "
                         f"({discount.sale_price} ₽), {details.type}, "
                         f"Metacritic: {details.meta if details.meta is not None else 'нет'}, "
                         f"скриншотов: {len(details.screenshots)}, отзывов: {details.recommendations}"

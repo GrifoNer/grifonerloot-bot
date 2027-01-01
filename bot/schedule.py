@@ -60,8 +60,8 @@ JOB_SPECS: tuple[JobSpec, ...] = (
         "discounts",
         "Скидки Steam",
         "publish_discounts",
-        {"hour": 19, "minute": 0},
-        "Ежедневно 19:00 — скидки Steam (альбом + карточка игры)",
+        {"day_of_week": "mon,wed,fri", "hour": 19, "minute": 0},
+        "Пн, Ср, Пт 19:00 — скидки Steam на известные игры (альбом + карточка)",
     ),
     JobSpec(
         "poll",
@@ -86,7 +86,7 @@ def describe_schedule(settings: Settings | None = None) -> list[str]:
                     f"тихие часы {settings.news_quiet_start:02d}:00–{settings.news_quiet_end:02d}:00"
                 )
             else:
-                limits = "лимит 8/день, интервал 45 мин., тихие часы 23:00–08:00"
+                limits = "лимит 4/день, интервал 210 мин., тихие часы 23:00–09:00"
             lines.append(f"Каждые {interval} мин. — свежие новости из игровых лент ({limits})")
         else:
             lines.append(spec.description)

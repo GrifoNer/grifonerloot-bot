@@ -9,11 +9,19 @@ from . import prompts
 from .config import Settings
 from .http import HttpClient, HttpError
 from .models import DiscountItem, FreeGameItem, MemeItem, NewsItem
-from .text_utils import clean_ai_text, is_too_similar, similarity_ratio
+from .text_utils import clean_ai_text, is_too_similar, similarity_ratio, trim_to_sentences
 
 logger = logging.getLogger(__name__)
 
 YANDEX_GPT_URL = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
+
+# Жёсткие ограничители длины: пост должен оставаться коротким, даже если модель не послушалась промпт.
+NEWS_MAX_CHARS = 600
+FACTS_MAX_CHARS = 600
+DISCOUNT_MAX_CHARS = 500
+FREE_GAME_MAX_CHARS = 450
+BREAKING_MAX_CHARS = 500
+MEME_MAX_CHARS = 250
 
 
 class AIClient:
@@ -78,11 +86,14 @@ class AIClient:
         *,
         breaking: bool = False,
         temperature: float | None = None,
+        max_chars: int | None = None,
     ) -> str | None:
         raw = await self.complete(system_prompt, user_prompt, temperature=temperature)
         if not raw:
             return None
         cleaned = clean_ai_text(raw, breaking=breaking)
+        if max_chars and len(cleaned) > max_chars:
+            cleaned = trim_to_sentences(cleaned, max_chars)
         if len(cleaned) < 15:
             logger.warning("YandexGPT вернул слишком короткий текст, считаем неудачей: %r", cleaned)
             return None
@@ -102,7 +113,7 @@ class AIClient:
 
     async def _extract_news_facts(self, item: NewsItem) -> str | None:
         system, user = prompts.build_news_facts_prompt(item)
-        facts = await self._generate(system, user, temperature=0.3)
+        facts = await self._generate(system, user, temperature=0.3, max_chars=FACTS_MAX_CHARS)
         if not facts or len(facts) < 20:
             return None
         return facts
@@ -112,7 +123,7 @@ class AIClient:
 
         # Шаг 1: обычный пересказ. Если модель пишет достаточно самостоятельно — на этом всё.
         system, user = prompts.build_news_prompt(item)
-        text = await self._generate(system, user)
+        text = await self._generate(system, user, max_chars=NEWS_MAX_CHARS)
         if not text:
             return None
         if not is_too_similar(text, source_material):
@@ -129,7 +140,9 @@ class AIClient:
                     item.title, facts, strict_rewrite=attempt > 0
                 )
                 temperature = min(1.0, base_temperature + (0.25 if attempt else 0.05))
-                text = await self._generate(system, user, temperature=temperature)
+                text = await self._generate(
+                    system, user, temperature=temperature, max_chars=NEWS_MAX_CHARS
+                )
                 if not text:
                     return None
                 if not is_too_similar(text, source_material):
@@ -141,7 +154,7 @@ class AIClient:
         # Если не удалось выписать факты — последняя попытка прямого переписывания
         logger.warning("Не удалось выписать факты для новости, пробуем строгий пересказ: %s", item.title)
         system, user = prompts.build_news_prompt(item, strict_rewrite=True)
-        text = await self._generate(system, user)
+        text = await self._generate(system, user, max_chars=NEWS_MAX_CHARS)
         if not text:
             return None
         if is_too_similar(text, source_material):
@@ -152,16 +165,16 @@ class AIClient:
 
     async def generate_breaking(self, item: NewsItem) -> str | None:
         system, user = prompts.build_breaking_prompt(item)
-        return await self._generate(system, user, breaking=True)
+        return await self._generate(system, user, breaking=True, max_chars=BREAKING_MAX_CHARS)
 
     async def generate_discount(self, item: DiscountItem) -> str | None:
         system, user = prompts.build_discount_prompt(item)
-        return await self._generate(system, user)
+        return await self._generate(system, user, max_chars=DISCOUNT_MAX_CHARS)
 
     async def generate_free_game(self, item: FreeGameItem) -> str | None:
         system, user = prompts.build_free_game_prompt(item)
-        return await self._generate(system, user)
+        return await self._generate(system, user, max_chars=FREE_GAME_MAX_CHARS)
 
     async def generate_meme(self, item: MemeItem) -> str | None:
         system, user = prompts.build_meme_prompt(item)
-        return await self._generate(system, user)
+        return await self._generate(system, user, max_chars=MEME_MAX_CHARS)

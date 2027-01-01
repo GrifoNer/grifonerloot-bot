@@ -53,14 +53,19 @@ NEWS_FEEDS: tuple[NewsFeed, ...] = (
 )
 FEED_WEIGHTS = {feed.name: feed.weight for feed in NEWS_FEEDS}
 
-# Что не считаем актуальной новостью для канала (поздравления, итоги, подборки, интервью).
+# Что не считаем актуальной новостью для канала (поздравления, итоги, подборки, интервью, обзоры).
 LOW_VALUE_NEWS_RE = re.compile(
     r"(?:"
     r"с\s+новым\s+годом|с\s+наступающим|поздравля(?:ет|ют|ем)|новогодн\w*\s+открытк"
     r"|подводя\s+итоги|подв[её]л[аи]?\s+итоги|итоги\s+года|итоги\s+20\d\d"
     r"|лучших\s+игр|лучшие\s+игры|игра\s+года|топ[-\s]?\d|подборк[аи]"
-    r"|рейтинг\s+лучших|выбор\s+читателей|самые\s+популярные|фаворит\w*\s+читателей"
+    r"|рейтинг\s+лучших|рейтинг\s+упоминаний|упоминаний\s+в\s+прессе"
+    r"|выбор\s+читателей|самые\s+популярные|фаворит\w*\s+читателей"
+    r"|главные\s+релизы|все\s+релизы|список\s+игр|что\s+выйдет|календарь\s+релизов"
+    r"|во\s+что\s+поиграть|главные\s+события"
     r"|\bколонка\b|\bмнение\b|\bинтервью\b|\bопрос\b"
+    r"|\bобзор\b|\bрецензи\w*|\bгайд\b|\bруководств\w*|\bпрохождени\w*"
+    r"|\bстрим\b|\bконкурс\b|\bрозыгрыш\w*"
     r")",
     re.IGNORECASE,
 )
@@ -70,6 +75,149 @@ IMPORTANT_NEWS_RE = re.compile(
     r"(?:анонс|релиз|вышел|вышла|выйдет|дата\s+выхода|трейлер|патч|обновлен|"
     r"бесплатн|раздач|скидк|распродаж|утечк|слив|отмен|перенос|закрыл|запрет|"
     r"взлом|эксклюзив|гта|gta|valve|rockstar|playstation|xbox|nintendo|steam|epic)",
+    re.IGNORECASE,
+)
+
+# Известные игры, франшизы и студии — матчим в заголовке и описании.
+# Новости про неизвестные маленькие игры отсекаются в is_interesting_news().
+MAJOR_TOPIC_RE = re.compile(
+    r"(?:"
+    # GTA / Rockstar
+    r"gta|гта|grand\s+theft\s+auto|rockstar|рокстар|red\s+dead|redemption|рдр|"
+    # Valve (без самого Steam — его учитываем отдельно только в заголовке)
+    r"valve|валв|half[- ]?life|хаф[- ]?лайф|portal|портал|left\s+4\s+dead|dota|дота|"
+    r"counter[- ]?strike|контр[- ]?страйк|\bcs2\b|cs:go|team\s+fortress|\btf2\b|"
+    # CD Projekt
+    r"cd\s*projekt|cdpr|cyberpunk|киберпанк|the\s+witcher|ведьмак|"
+    # Bethesda / Xbox Game Studios
+    r"bethesda|беседк|skyrim|скайрим|elder\s+scrolls|древние\s+свитки|"
+    r"fallout|фоллаут|\bdoom\b|\bдум\b|starfield|старфилд|indiana\s+jones|индиана\s+джонс|"
+    r"halo|хало|forza|форза|gears\s+of\s+war|\bfable\b|"
+    # Sony / PlayStation Studios
+    r"naughty\s+dog|last\s+of\s+us|одни\s+из\s+нас|god\s+of\s+war|бог\s+войны|"
+    r"spider[- ]?man|человек[- ]?паук|ghost\s+of\s+tsushima|призрак\s+цусимы|"
+    r"\bhorizon\b|uncharted|анчартед|insomniac|sucker\s+punch|santa\s+monica|"
+    # Nintendo-франшизы
+    r"mario|марио|zelda|зельд|pokemon|покемон|metroid|метроид|splatoon|сплатун|"
+    r"animal\s+crossing|fire\s+emblem|"
+    # Capcom
+    r"capcom|капком|resident\s+evil|резидент|monster\s+hunter|монстер\s+хантер|"
+    r"street\s+fighter|стрит\s+файтер|devil\s+may\s+cry|dragon'?s\s+dogma|pragmata|"
+    # Square Enix
+    r"square\s+enix|сквер\s+эникс|final\s+fantasy|финал\s+фэнтези|dragon\s+quest|"
+    r"kingdom\s+hearts|\bnier\b|ниер|"
+    # Sega / Atlus
+    r"\bsega\b|сега|sonic|соник|yakuza|якудза|like\s+a\s+dragon|persona|персона|"
+    r"\batlus\b|metaphor|"
+    # EA / Ubisoft / Take-Two
+    r"\bea\b|electronic\s+arts|battlefield|батлфилд|need\s+for\s+speed|the\s+sims|\bсимс\b|"
+    r"mass\s+effect|dragon\s+age|\bfifa\b|ea\s+fc|"
+    r"ubisoft|юбисофт|assassin'?s\s+creed|ассасин|far\s+cry|фар\s+край|"
+    r"rainbow\s+six|watch\s+dogs|ghost\s+recon|the\s+division|for\s+honor|"
+    r"prince\s+of\s+persia|anno\s+\d|trackmania|rayman|"
+    r"take[- ]?two|borderlands|бордерлендс|bioshock|биошок|mafia|мафия|"
+    r"civilization|цивилизац|\bxcom\b|"
+    # Epic / online hits
+    r"fortnite|фортнайт|unreal\s+engine|"
+    r"baldur'?s\s+gate|болдерс\s+гейт|balatro|балатро|larian|лариан|"
+    r"elden\s+ring|элден\s+ринг|dark\s+souls|дарк\s+соулс|fromsoftware|sekiro|секиро|"
+    r"armored\s+core|"
+    r"hogwarts|хогвартс|harry\s+potter|гарри\s+поттер|"
+    r"minecraft|майнкрафт|roblox|роблокс|terraria|террария|stardew|стардью|among\s+us|"
+    r"hollow\s+knight|полый\s+рыцарь|silksong|palworld|палворлд|"
+    r"helldivers|хеллдайверс|black\s+myth|чёрный\s+миф|wukong|"
+    r"stalker|сталкер|\bmetro\b|метро\s+2033|atomic\s+heart|атомное\s+сердце|"
+    r"tomb\s+raider|расхитительница\s+гробниц|mortal\s+kombat|смертельная\s+битва|"
+    r"dying\s+light|dead\s+island|dead\s+by\s+daylight|"
+    r"warframe|destiny|apex\s+legends|\bpubg\b|rocket\s+league|brawlhalla|"
+    r"\bhades\b|supergiant|"
+    r"wargaming|мир\s+танков|war\s+thunder|вар\s+тандер|gaijin|lesta|леста|"
+    r"kojima|кодзима|death\s+stranding|"
+    r"games?\s+awards|церемони\w+\s+награжд|"
+    r"региональн\w+\s+цен|цены?\s+на\s+игры|"
+    r"закон\w*\s+о\s+видеоигр|регулирован\w+\s+игр"
+    r")",
+    re.IGNORECASE,
+)
+
+# Платформы, магазины и сервисы: считаем темой новости только если они в заголовке,
+# а не просто в описании релиза маленькой игры («вышла в Steam»).
+PLATFORM_TOPIC_RE = re.compile(
+    r"(?:steam|стим|steam\s+deck|стим\s+дек|epic\s+games|эпик\s+геймс|\bgog\b|"
+    r"playstation|плейстейшн|\bps5\b|\bps4\b|ps\s*plus|пс\s*плюс|sony|сони|"
+    r"xbox|иксбокс|game\s+pass|гейм\s*пасс|microsoft|майкрософт|"
+    r"nintendo|нинтендо|switch|свитч)",
+    re.IGNORECASE,
+)
+
+# «Игра X вышла в Steam/на Xbox» — это обычный релиз, а не новость про платформу.
+RELEASE_ON_PLATFORM_RE = re.compile(
+    r"(?:вышл[аи]?|выпущен[аоы]?|доступн[аоы]?|стартовал[ао]?|дебютировал[ао]?|"
+    r"появил[ась]+|добрал[ась]+|запущен[аоы]?)\s+(?:в|на)\s+"
+    r"(?:steam|стим|epic\s+games|playstation|ps5|ps4|xbox|nintendo|switch|свитч|пк)",
+    re.IGNORECASE,
+)
+
+# Темы, которые не публикуем в новостях и скидках: узкие/гиковские или «околоигровые» инфоповоды.
+NICHE_TOPIC_RE = re.compile(
+    r"(?:warhammer|вархаммер|space\s+marine\s+2|darktide|"
+    r"визуальн\w*\s+новелл|\bновелл|дейтинг|симулятор\s+свидан|хентай|эротик|"
+    r"настольн\w+|tabletop|board\s+game|"
+    r"фанатск\w+\s+(?:ремейк|проект)|фан-?ремейк|"
+    r"\bмод(?:ы|ов|а|ам|е|ин)?\b|\bмоды\b|\bскин(?:ы|ов|а|ам|е)?\b)",
+    re.IGNORECASE,
+)
+
+# Рутинные патчи и мелкие обновления: не отсекаем, но понижаем приоритет.
+ROUTINE_NEWS_RE = re.compile(
+    r"(?:патч|хотфикс|балансн\w+\s+правк|мелк\w+\s+обновлен|обновлени\w+\s+баланс)",
+    re.IGNORECASE,
+)
+
+# Известные игры и франшизы для скидок Steam: только то, что узнает широкая аудитория.
+POPULAR_GAME_RE = re.compile(
+    r"(?:"
+    r"gta|grand\s+theft\s+auto|red\s+dead|rockstar|la\s+noire|max\s+payne|bully|"
+    r"half[- ]?life|portal|left\s+4\s+dead|\bdota\b|counter[- ]?strike|\bcs2\b|team\s+fortress|"
+    r"cyberpunk|witcher|ведьмак|"
+    r"elder\s+scrolls|skyrim|fallout|\bdoom\b|starfield|dishonored|wolfenstein|prey\b|"
+    r"resident\s+evil|monster\s+hunter|devil\s+may\s+cry|dragon'?s\s+dogma|street\s+fighter|"
+    r"final\s+fantasy|dragon\s+quest|kingdom\s+hearts|\bnier\b|"
+    r"dark\s+souls|elden\s+ring|sekiro|armored\s+core|fromsoftware|"
+    r"baldur'?s\s+gate|divinity|larian|"
+    r"assassin'?s\s+creed|far\s+cry|rainbow\s+six|ghost\s+recon|watch\s+dogs|the\s+division|for\s+honor|"
+    r"prince\s+of\s+persia|anno\s+\d|trackmania|rayman|child\s+of\s+light|"
+    r"battlefield|need\s+for\s+speed|the\s+sims|mass\s+effect|dragon\s+age|star\s+wars|"
+    r"it\s+takes\s+two|a\s+way\s+out|split\s+fiction|fifa|ea\s+fc|"
+    r"borderlands|bioshock|mafia|civilization|xcom|"
+    r"call\s+of\s+duty|diablo|overwatch|world\s+of\s+warcraft|warcraft|starcraft|hearthstone|"
+    r"god\s+of\s+war|last\s+of\s+us|spider[- ]?man|ghost\s+of\s+tsushima|horizon|uncharted|"
+    r"ratchet|returnal|helldivers|bloodborne|gran\s+turismo|"
+    r"halo|forza|gears\s+of\s+war|ori\s+and|sea\s+of\s+thieves|state\s+of\s+decay|"
+    r"minecraft|roblox|terraria|stardew|hollow\s+knight|palworld|valheim|subnautica|"
+    r"rust|ark\s+survival|sons\s+of\s+the\s+forest|\braft\b|green\s+hell|"
+    r"among\s+us|fall\s+guys|rocket\s+league|apex\s+legends|\bpubg\b|escape\s+from\s+tarkov|dayz|"
+    r"dead\s+by\s+daylight|dying\s+light|dead\s+island|hunt\s+showdown|"
+    r"warframe|destiny|the\s+finals|marvel\s+rivals|brawlhalla|"
+    r"tomb\s+raider|mortal\s+kombat|batman|lego|middle[- ]earth|mad\s+max|"
+    r"hogwarts|project\s+zomboid|rimworld|kerbal|factorio|satisfactory|balatro|hades|"
+    r"black\s+myth|wukong|atomic\s+heart|stalker|metro\s+exodus|\barma\b|day\s+of\s+defeat|"
+    r"age\s+of\s+empires|farming\s+simulator|euro\s+truck\s+simulator|"
+    r"american\s+truck\s+simulator|beamng|city\s+skylines|"
+    r"no\s+man'?s\s+sky|outer\s+wilds|dishonored|deathloop|"
+    r"cuphead|celeste|dead\s+cells|slay\s+the\s+spire|vampire\s+survivors|"
+    r"lethal\s+company|phasmophobia|content\s+warning|"
+    r"nba\s*2k|wwe\s*2k|madden|\bf1\b|"
+    r"xbox|playstation|steam"
+    r")",
+    re.IGNORECASE,
+)
+
+# Игры, которые не берём в скидки даже при большой скидке и высоком рейтинге.
+UNINTERESTING_DISCOUNT_RE = re.compile(
+    r"(?:warhammer|вархаммер|space\s+marine|darktide|"
+    r"soundtrack|саундтрек|upgrade|dlc|season\s+pass|боевой\s+пропуск|"
+    r"визуальн\w+\s+новелл|hentai|хентай|nsfw|adult\s+only)",
     re.IGNORECASE,
 )
 
@@ -152,6 +300,10 @@ REDDIT_SPAM_KEYWORDS = [
 ]
 
 STEAM_SPECIALS_URL = "https://store.steampowered.com/api/featuredcategories?cc=ru&l=russian"
+STEAM_SEARCH_SPECIALS_URL = (
+    "https://store.steampowered.com/search/results/?query&start=0&count=30"
+    "&filter=topsellers&specials=1&infinite=1&cc=ru&l=russian"
+)
 STEAM_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
 
 EPIC_ENDPOINTS = [
@@ -325,11 +477,100 @@ def parse_steam_specials(payload: dict[str, Any], limit: int = 30) -> list[Disco
     return result
 
 
-async def get_discounts(client: HttpClient, limit: int = 30) -> list[DiscountItem]:
-    payload = await client.get_json(STEAM_SPECIALS_URL, headers=STEAM_HEADERS)
-    if not isinstance(payload, dict):
+def _search_price_to_text(raw: str) -> str:
+    """Превращает цену из HTML поиска Steam («1 499 руб.») в «1 499»."""
+    cleaned = html_lib.unescape(raw or "").replace("\xa0", " ")
+    cleaned = re.sub(r"(?i)руб\.?|₽|\brub\b", "", cleaned)
+    cleaned = cleaned.replace(" ", "").replace(",", ".")
+    try:
+        return format_number(float(cleaned))
+    except ValueError:
+        return re.sub(r"\s+", " ", html_lib.unescape(raw or "")).strip()
+
+
+def parse_steam_search_specials(raw: str, limit: int = 30) -> list[DiscountItem]:
+    """Парсит скидки из страницы поиска Steam (топ-продажи со скидкой, рубли)."""
+    text = (raw or "").strip()
+    if not text:
         return []
-    return parse_steam_specials(payload, limit=limit)
+    html_text = text
+    if not text.lstrip().startswith("<"):
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            return []
+        html_text = str(data.get("results_html") or "") if isinstance(data, dict) else ""
+    if not html_text:
+        return []
+
+    result: list[DiscountItem] = []
+    for match in re.finditer(
+        r'<a\b[^>]*class="[^"]*search_result_row[^"]*"[\s\S]*?</a>', html_text, re.IGNORECASE
+    ):
+        row = match.group(0)
+        app_match = re.search(r'data-ds-appid="(\d+)"', row) or re.search(r"/app/(\d+)/", row)
+        if not app_match:
+            continue
+        app_id = app_match.group(1)
+        title_match = re.search(r'class="title"[^>]*>([\s\S]*?)</span>', row)
+        title = clean_html(title_match.group(1)) if title_match else ""
+        if not title:
+            continue
+        pct_match = re.search(r'data-discount="(\d+)"', row) or re.search(r"-(\d+)\s*%", row)
+        if not pct_match:
+            continue
+        discount_percent = int(pct_match.group(1))
+        if discount_percent <= 0:
+            continue
+        old_match = re.search(r'class="discount_original_price"[^>]*>([\s\S]*?)</div>', row)
+        new_match = re.search(r'class="discount_final_price"[^>]*>([\s\S]*?)</div>', row)
+        if not old_match or not new_match:
+            continue
+        normal_price = _search_price_to_text(clean_html(old_match.group(1)))
+        sale_price = _search_price_to_text(clean_html(new_match.group(1)))
+        if not normal_price or not sale_price:
+            continue
+        result.append(
+            DiscountItem(
+                app_id=app_id,
+                title=title,
+                sale_price=sale_price,
+                normal_price=normal_price,
+                discount_percent=discount_percent,
+                steam_link=f"https://store.steampowered.com/app/{app_id}/",
+                image=f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg",
+            )
+        )
+        if len(result) >= limit:
+            break
+    return result
+
+
+async def get_discounts(client: HttpClient, limit: int = 30) -> list[DiscountItem]:
+    """Скидки Steam: топ-скидки из featuredcategories + популярные игры со скидкой из поиска."""
+    items: list[DiscountItem] = []
+    try:
+        payload = await client.get_json(STEAM_SPECIALS_URL, headers=STEAM_HEADERS)
+        if isinstance(payload, dict):
+            items.extend(parse_steam_specials(payload, limit=limit))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Steam featuredcategories не ответил: %s", exc)
+
+    if len(items) < limit:
+        try:
+            raw = await client.get_text(
+                STEAM_SEARCH_SPECIALS_URL, headers=STEAM_HEADERS, retries=1, timeout=20
+            )
+            items.extend(parse_steam_search_specials(raw, limit=limit))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Steam поиск скидок не ответил: %s", exc)
+
+    unique: dict[str, DiscountItem] = {}
+    for item in items:
+        existing = unique.get(item.app_id)
+        if existing is None or item.discount_percent > existing.discount_percent:
+            unique[item.app_id] = item
+    return list(unique.values())[:limit]
 
 
 def parse_steam_appdetails(payload: dict[str, Any], app_id: str) -> SteamDetails | None:
@@ -357,6 +598,7 @@ def parse_steam_appdetails(payload: dict[str, Any], app_id: str) -> SteamDetails
     )
     release = str((info.get("release_date") or {}).get("date") or "Нет данных")
     developers = ", ".join(str(d).strip() for d in (info.get("developers") or []) if d)
+    publishers = ", ".join(str(p).strip() for p in (info.get("publishers") or []) if p)
     recommendations = int(((info.get("recommendations") or {}).get("total")) or 0)
 
     return SteamDetails(
@@ -364,12 +606,36 @@ def parse_steam_appdetails(payload: dict[str, Any], app_id: str) -> SteamDetails
         genres=genres or "Нет данных",
         release=release or "Нет данных",
         developers=developers or "Нет данных",
+        publishers=publishers,
         screenshots=screenshots,
         type=str(info.get("type") or ""),
         recommendations=recommendations,
         is_free=bool(info.get("is_free")),
         short_description=str(info.get("short_description") or ""),
     )
+
+
+def is_uninteresting_discount(title: str, details: SteamDetails) -> bool:
+    text = f"{title} {details.developers} {details.publishers}"
+    return bool(UNINTERESTING_DISCOUNT_RE.search(text))
+
+
+def is_popular_discount(title: str, details: SteamDetails) -> bool:
+    """True, если скидка на игру, которую узнает широкая аудитория.
+
+    Известные франшизы проходят с запасом по отзывам или рейтингу; неизвестные игры —
+    только если у них очень много отзывов и высокий Metacritic. Warhammer и околоигровой
+    шум отсекаются сразу.
+    """
+    if is_uninteresting_discount(title, details):
+        return False
+    known_title = bool(POPULAR_GAME_RE.search(title))
+    meta = details.meta
+    reviews = details.recommendations
+    if known_title:
+        return reviews >= 100 or (meta is not None and meta >= 70)
+    # Незнакомая по названию игра: допускаем только явных гигантов с высоким рейтингом
+    return reviews >= 2000 and (meta is None or meta >= 75)
 
 
 async def get_steam_details(client: HttpClient, app_id: str) -> SteamDetails | None:
@@ -767,6 +1033,23 @@ def is_low_value_news(item: NewsItem) -> bool:
     return bool(LOW_VALUE_NEWS_RE.search(f"{item.title} {item.summary}"))
 
 
+def is_interesting_news(item: NewsItem) -> bool:
+    """True, если новость про известную франшизу/студию/платформу и без «нишевых» тем.
+
+    Так отсекаются релизы и патчи маленьких игр, о которых широкая аудитория не слышала.
+    """
+    text = f"{item.title} {item.summary}"
+    if NICHE_TOPIC_RE.search(text):
+        return False
+    if MAJOR_TOPIC_RE.search(text):
+        return True
+    # Платформы и магазины считаем темой только по заголовку и только если это не
+    # обычный релиз очередной игры «вышла в Steam/на Xbox».
+    if PLATFORM_TOPIC_RE.search(item.title) and not RELEASE_ON_PLATFORM_RE.search(item.title):
+        return True
+    return False
+
+
 def score_news_item(
     item: NewsItem,
     *,
@@ -774,18 +1057,23 @@ def score_news_item(
     max_age_hours: int,
     source_weight: float | None = None,
 ) -> float:
-    """Оценка кандидата: свежесть важнее всего, затем источник, картинка и инфоповод."""
+    """Оценка кандидата: известность темы и инфоповод важнее, свежесть и источник — следом."""
     published = item.published_at or now
     age_hours = max(0.0, (now - published).total_seconds() / 3600)
     freshness = max(0.0, 1.0 - age_hours / max(int(max_age_hours), 1))
     weight = FEED_WEIGHTS.get(item.source, 0.5) if source_weight is None else source_weight
-    score = freshness * 3.0 + weight
+    text = f"{item.title} {item.summary}"
+    score = freshness * 2.0 + weight * 1.2
+    if MAJOR_TOPIC_RE.search(text):
+        score += 1.5
+    if IMPORTANT_NEWS_RE.search(text):
+        score += 0.4
     if item.image:
-        score += 0.35
+        score += 0.3
     if len(item.summary) >= 100:
-        score += 0.2
-    if IMPORTANT_NEWS_RE.search(f"{item.title} {item.summary}"):
-        score += 0.25
+        score += 0.15
+    if ROUTINE_NEWS_RE.search(text):
+        score -= 0.6
     return round(score, 4)
 
 
@@ -828,8 +1116,9 @@ async def get_fresh_news(
     per_source_limit: int = 4,
     limit: int = 40,
     now: datetime | None = None,
+    only_broad_interest: bool = True,
 ) -> list[NewsItem]:
-    """Собирает свежие новости из всех лент, убирает шум и дубли, сортирует по оценке."""
+    """Собирает свежие новости из всех лент, убирает шум/неизвестные игры и дубли, сортирует по оценке."""
     now = (now or datetime.now(timezone.utc))
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -853,6 +1142,8 @@ async def get_fresh_news(
             if age_seconds > max_age_hours * 3600 or age_seconds < -6 * 3600:
                 continue
             if is_low_value_news(item):
+                continue
+            if only_broad_interest and not is_interesting_news(item):
                 continue
             item.score = score_news_item(item, now=now, max_age_hours=max_age_hours, source_weight=feed.weight)
             collected.append(item)

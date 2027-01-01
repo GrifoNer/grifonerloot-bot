@@ -44,6 +44,11 @@ def test_schedule_next_fire_times():
     assert _next("discounts", friday_10) == datetime(2027, 1, 1, 19, 0, tzinfo=MSK)
     assert _next("poll", friday_10) == datetime(2027, 1, 1, 20, 0, tzinfo=MSK)
 
+    # Скидки выходят только по понедельникам, средам и пятницам
+    tuesday_10 = datetime(2027, 1, 5, 10, 0, tzinfo=MSK)
+    assert _next("discounts", tuesday_10) == datetime(2027, 1, 6, 19, 0, tzinfo=MSK)
+    assert "Пн, Ср, Пт" in describe_schedule()[list(JOB_SPECS_BY_ID).index("discounts")]
+
 
 def test_describe_schedule_mentions_news_limits():
     from bot.config import Settings
@@ -89,7 +94,8 @@ def test_prompts_contain_lengths_and_no_share_bait():
     meme = MemeItem(title="Мем", link="https://reddit.com/x", image="https://i.redd.it/x.png")
 
     news_system, news_user = prompts.build_news_prompt(news)
-    assert "150–250" in news_system
+    assert "45–75" in news_system
+    assert "2–3 коротких абзаца" in news_system
     assert "Заголовок" in news_user and "Описание" in news_user
     assert "своими словами" in news_system
     assert "не копируй" in news_system.lower()
@@ -107,16 +113,17 @@ def test_prompts_contain_lengths_and_no_share_bait():
     assert "слишком близка" in strict_system
 
     breaking_system, _ = prompts.build_breaking_prompt(news)
-    assert "80–120" in breaking_system
+    assert "35–60" in breaking_system
     assert "Не используй слова «срочно», «важно», «только что»" in breaking_system
 
     discount_system, discount_user = prompts.build_discount_prompt(discount)
-    assert "100–140" in discount_system
+    assert "40–65" in discount_system
+    assert "2 коротких абзаца" in discount_system
     assert "процентах" in discount_system and "цену" in discount_system
     assert "50%" in discount_user and "100 ₽" in discount_user and "200 ₽" in discount_user
 
     free_system, _ = prompts.build_free_game_prompt(free)
-    assert "80–120" in free_system
+    assert "35–60" in free_system
 
     meme_system, _ = prompts.build_meme_prompt(meme)
     assert "20–50" in meme_system

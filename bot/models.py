@@ -44,6 +44,7 @@ class SteamDetails:
     genres: str
     release: str
     developers: str
+    publishers: str = ""
     screenshots: list[str] = field(default_factory=list)
     type: str = ""
     recommendations: int = 0

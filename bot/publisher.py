@@ -36,7 +36,8 @@ logger = logging.getLogger(__name__)
 
 CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
-DISCOUNT_MAX_ATTEMPTS = 12
+DISCOUNT_MAX_ATTEMPTS = 24
+DISCOUNT_MIN_PERCENT = 25
 NEWS_IMAGE_TRIES = 4
 NEWS_CANDIDATE_ATTEMPTS = 6
 NEWS_MIN_SOURCE_CHARS = 40
@@ -571,7 +572,7 @@ class Publisher:
         raise last_exc
 
     async def _publish_discounts(self, *, dry_run: bool = False, chat_id: int | str | None = None) -> PublishResult:
-        discounts = await sources.get_discounts(self.http, limit=30)
+        discounts = await sources.get_discounts(self.http, limit=40)
         if not discounts:
             return PublishResult("skipped", "discounts", detail="Steam не вернул скидок")
 
@@ -583,11 +584,14 @@ class Publisher:
 
         target = self._target(dry_run=dry_run, chat_id=chat_id)
         for discount in fresh[:DISCOUNT_MAX_ATTEMPTS]:
+            if discount.discount_percent < DISCOUNT_MIN_PERCENT:
+                continue
             details = await sources.get_steam_details(self.http, discount.app_id)
             if not details or details.type != "game" or details.is_free:
                 continue
-            # Отсекаем малоизвестные игры без рейтинга и отзывов
-            if details.meta is None and details.recommendations < 50:
+            # Только известные игры с нормальным рейтингом/отзывами; Warhammer и мелкие игры — мимо
+            if not sources.is_popular_discount(discount.title, details):
+                logger.info("Пропускаем скидку «%s»: неизвестная или неинтересная игра", discount.title)
                 continue
 
             image_urls = [discount.image] + details.screenshots[:2]

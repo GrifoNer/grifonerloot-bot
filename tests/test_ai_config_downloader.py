@@ -116,11 +116,11 @@ def test_load_settings_news_pipeline_vars(monkeypatch):
 def test_news_pipeline_defaults():
     settings = make_settings()
     assert settings.news_poll_minutes == 15
-    assert settings.news_min_interval_minutes == 45
+    assert settings.news_min_interval_minutes == 210
     assert settings.news_max_age_hours == 12
-    assert settings.news_max_per_day == 8
+    assert settings.news_max_per_day == 4
     assert settings.news_quiet_start == 23
-    assert settings.news_quiet_end == 8
+    assert settings.news_quiet_end == 9
 
 
 def test_load_settings_rejects_bad_news_values(monkeypatch):

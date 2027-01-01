@@ -1,10 +1,17 @@
 import asyncio
+import json
 from datetime import datetime, timezone
 
+from bot import ai as ai_mod
 from bot import sources
 from bot.ai import AIClient
-from bot.models import NewsItem
-from bot.text_utils import is_too_similar, similarity_ratio, titles_similar
+from bot.models import NewsItem, SteamDetails
+from bot.text_utils import (
+    is_too_similar,
+    similarity_ratio,
+    titles_similar,
+    trim_to_sentences,
+)
 
 NOW = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
 LONG_DESCRIPTION = (
@@ -102,7 +109,7 @@ def test_get_fresh_news_filters_old_and_noise_and_dedups_clusters():
         igromania_url: _rss(
             [
                 (
-                    "Студия X показала геймплей кооперативного шутера",
+                    "Sony показала геймплей кооперативного шутера",
                     "https://www.igromania.ru/news/1",
                     "Свежие подробности кооперативного шутера.",
                     "Fri, 01 Jan 2027 12:20:00 +0300",
@@ -118,7 +125,7 @@ def test_get_fresh_news_filters_old_and_noise_and_dedups_clusters():
     assert not any("Очень старая" in title for title in titles)
     # Дубликат про анонс Valve из двух изданий склеен в одну новость
     assert sum(1 for title in titles if "Valve" in title) == 1
-    assert "Студия X показала геймплей кооперативного шутера" in titles
+    assert "Sony показала геймплей кооперативного шутера" in titles
     # Оценка свежести проставлена, свежие выше старых
     assert all(item.score > 0 for item in news)
     assert news == sorted(news, key=lambda it: it.score, reverse=True)
@@ -129,7 +136,7 @@ def test_get_fresh_news_skips_failed_feed():
     good = _rss(
         [
             (
-                "Новость из DTF",
+                "Valve анонсировала новую игру из DTF",
                 "https://dtf.ru/games/10",
                 LONG_DESCRIPTION,
                 "Fri, 01 Jan 2027 12:00:00 +0300",
@@ -139,7 +146,7 @@ def test_get_fresh_news_skips_failed_feed():
     routes = {feed.url: RuntimeError("лента упала") for feed in sources.NEWS_FEEDS}
     routes[dtf_url] = good
     news = run(sources.get_fresh_news(FakeHttp(routes), max_age_hours=12, now=NOW))
-    assert [item.title for item in news] == ["Новость из DTF"]
+    assert [item.title for item in news] == ["Valve анонсировала новую игру из DTF"]
 
 
 def test_extract_article_text_from_article_and_og_image():
@@ -176,7 +183,7 @@ def test_get_fresh_news_limits_dominance_of_one_source():
     dtf_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "dtf")
     goha_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "goha")
     titles = [
-        "Skyrim получил мод с новыми локациями",
+        "Skyrim получила обновление с новыми локациями",
         "Valve показала статистику продаж Steam Deck",
         "Sony снизила цену PlayStation 5",
         "Nintendo анонсировала Direct",
@@ -329,7 +336,7 @@ def test_news_facts_prompts_are_safe_and_use_facts_only():
 
     item = NewsItem(title="Заголовок", summary="Описание", link="https://example.com", full_text="Полный текст статьи.")
     facts_system, facts_user = prompts.build_news_facts_prompt(item)
-    assert "3–7 пунктов" in facts_system
+    assert "3–5 пунктов" in facts_system
     assert "не копируй" in facts_system.lower()
     assert "Полный текст статьи." in facts_user
 
@@ -337,9 +344,121 @@ def test_news_facts_prompts_are_safe_and_use_facts_only():
         "Заголовок", "- Факт первый\n- Факт второй"
     )
     assert "только факты" in post_system.lower() or "только факты из списка" in post_system.lower()
-    assert "120–200" in post_system
+    assert "45–70" in post_system
+    assert "2–3 коротких абзаца" in post_system
     assert "Не добавляй @grifonerloot" in post_system
     assert "Полный текст статьи." not in post_user
     assert "- Факт первый" in post_user
     strict_system, _ = prompts.build_news_from_facts_prompt("Заголовок", "- Факт", strict_rewrite=True)
     assert "слишком похож" in strict_system
+
+
+def _news(title: str, summary: str = "Подробности события из мира игр.") -> NewsItem:
+    return NewsItem(title=title, summary=summary, link="https://example.com/news")
+
+
+def test_is_interesting_news_keeps_major_topics_and_filters_unknown_and_niche():
+    assert sources.is_interesting_news(_news("Valve анонсировала новую игру"))
+    assert sources.is_interesting_news(_news("Sony снизила цену PlayStation 5"))
+    assert sources.is_interesting_news(_news("CD Projekt показала новый трейлер Ведьмака"))
+    assert not sources.is_interesting_news(_news("Студия X выпустила маленькую инди-игру"))
+    assert not sources.is_interesting_news(_news("Warhammer 40,000: Space Marine 2 получила патч"))
+    assert not sources.is_interesting_news(_news("Skyrim получил мод с новыми локациями"))
+    assert not sources.is_interesting_news(
+        _news("Почему раньше до этого не додумались? Рендер для Blender ускоряет трассировку")
+    )
+    # Платформа в описании обычного релиза не делает новость широко интересной
+    assert not sources.is_interesting_news(
+        _news("Неизвестная инди-игра вышла в Steam", "Небольшая студия выпустила проект в Steam.")
+    )
+    assert sources.is_interesting_news(_news("Steam изменил региональные цены в России"))
+
+
+def test_get_fresh_news_skips_unknown_games_and_warhammer():
+    dtf_url = next(feed.url for feed in sources.NEWS_FEEDS if feed.name == "dtf")
+    routes = {
+        dtf_url: _rss(
+            [
+                (
+                    "Valve анонсировала новую игру",
+                    "https://dtf.ru/games/1",
+                    LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 12:00:00 +0300",
+                ),
+                (
+                    "Неизвестная студия выпустила маленькую игру",
+                    "https://dtf.ru/games/2",
+                    LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 12:05:00 +0300",
+                ),
+                (
+                    "Warhammer 40,000: новая игра по вселенной",
+                    "https://dtf.ru/games/3",
+                    LONG_DESCRIPTION,
+                    "Fri, 01 Jan 2027 12:10:00 +0300",
+                ),
+            ]
+        )
+    }
+    news = run(sources.get_fresh_news(FakeHttp(routes), max_age_hours=12, now=NOW))
+    assert [item.title for item in news] == ["Valve анонсировала новую игру"]
+
+
+def test_parse_steam_search_specials_extracts_discounts():
+    row = (
+        '<a data-ds-appid="1245620" class="search_result_row ds_collapse_flag" '
+        'href="https://store.steampowered.com/app/1245620/ELDEN_RING/">'
+        '<span class="title">ELDEN RING</span>'
+        '<div class="discount_original_price">3 999 руб.</div>'
+        '<div class="discount_final_price">2 599 руб.</div>'
+        '<div class="discount_pct" data-discount="35">-35%</div></a>'
+    )
+    no_discount = (
+        '<a data-ds-appid="10" class="search_result_row" href="https://store.steampowered.com/app/10/">'
+        '<span class="title">Без скидки</span></a>'
+    )
+    raw = json.dumps({"results_html": row + no_discount})
+    discounts = sources.parse_steam_search_specials(raw)
+    assert len(discounts) == 1
+    item = discounts[0]
+    assert item.app_id == "1245620"
+    assert item.title == "ELDEN RING"
+    assert item.discount_percent == 35
+    assert item.normal_price == "3 999"
+    assert item.sale_price == "2 599"
+    assert item.steam_link.endswith("/app/1245620/")
+
+
+def test_is_popular_discount_filters_unknown_games_and_warhammer():
+    def details(**overrides):
+        data = dict(meta=88, genres="Экшены", release="2025", developers="Студия", recommendations=5000)
+        data.update(overrides)
+        return SteamDetails(**data)
+
+    assert sources.is_popular_discount("ELDEN RING", details(meta=94))
+    assert not sources.is_popular_discount(
+        "Warhammer 40,000: Space Marine 2", details(meta=82, recommendations=50000)
+    )
+    assert not sources.is_popular_discount("Tiny Unknown Game", details(meta=None, recommendations=50))
+    assert not sources.is_popular_discount("Tiny Unknown Game", details(meta=80, recommendations=300))
+    assert not sources.is_popular_discount("Tiny Unknown Game", details(meta=60, recommendations=5000))
+    assert sources.is_popular_discount("Tiny Unknown Game", details(meta=None, recommendations=5000))
+
+
+def test_trim_to_sentences_keeps_complete_sentences():
+    text = "Первое предложение про игру. " * 20
+    trimmed = trim_to_sentences(text, 60)
+    assert len(trimmed) <= 60
+    assert trimmed.endswith(".")
+    assert not trimmed.endswith("…")
+
+
+def test_ai_client_limits_news_post_length():
+    source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
+    long_text = "Компания Valve готовит сюрприз для фанатов и раскрывает детали. " * 30
+    item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
+    http = FakeHttp({"ai": [long_text]})
+    text = run(AIClient(http, AI_SETTINGS).generate_news(item))
+    assert text
+    assert len(text) <= ai_mod.NEWS_MAX_CHARS
+    assert text.endswith(".")
