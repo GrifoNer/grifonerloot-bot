@@ -14,6 +14,60 @@ BASE_RULES = (
 )
 
 
+def _news_material(item: NewsItem) -> str:
+    source_text = (item.full_text or "").strip()
+    summary = (item.summary or "").strip()
+    if source_text and summary and summary not in source_text and len(summary) >= 40:
+        material = f"{summary}\n\n{source_text}"
+    else:
+        material = source_text or summary or item.title
+    return material[:4000]
+
+
+def build_news_facts_prompt(item: NewsItem) -> tuple[str, str]:
+    """Первый шаг для упрямых случаев: выписать голые факты своими словами."""
+    system = (
+        "Ты — редактор игрового Telegram-канала. Выпиши из материала голые факты, "
+        "чтобы по ним потом написать новость заново, другими словами.\n"
+        "Правила:\n"
+        "- 3–7 пунктов, каждый с новой строки и начинается с «- ».\n"
+        "- В каждом пункте только факт: кто, что, когда, где, числа, названия игр, компаний и платформ.\n"
+        "- Формулируй своими словами, не копируй предложения и длинные фразы из материала; "
+        "в одном пункте не больше 12 слов.\n"
+        "- Никаких оценок, воды, ссылок, эмодзи, хэштегов и упоминаний источника.\n"
+        "- Не добавляй того, чего нет в материале.\n"
+        "Ответь только списком фактов."
+    )
+    user = f"Заголовок: {item.title}\n\nМатериал:\n{_news_material(item)}"
+    return system, user
+
+
+def build_news_from_facts_prompt(title: str, facts: str, *, strict_rewrite: bool = False) -> tuple[str, str]:
+    """Второй шаг: пишем пост только по фактам, без исходного текста статьи."""
+    system = (
+        BASE_RULES
+        + "\n\nЗадача: написать самостоятельный пост-новость для Telegram-канала по списку фактов ниже. "
+        "Раскрой главный факт, затем объясни детали и значение новости для игроков. "
+        "Пиши связным живым текстом своими словами: не копируй формулировки из списка дословно, "
+        "меняй порядок слов и структуру предложений, используй синонимы. "
+        "Не начинай пост с копирования заголовка. "
+        "Используй только факты из списка: не выдумывай подробности, цифры, даты, цитаты, "
+        "разработчиков и контекст, которых там нет. "
+        "Не упоминай список фактов, издание-источник и не вставляй ссылки. "
+        "Добавь 1–2 уместных эмодзи, но не превращай пост в набор смайлов.\n\n"
+        "📏 ДЛИНА ПОСТА: 120–200 слов, если фактов достаточно; "
+        "если фактов мало — 70–120 слов. Информационный стиль, без призывов к действию в конце."
+    )
+    if strict_rewrite:
+        system += (
+            "\n\nВАЖНО: предыдущий вариант оказался слишком похож на исходный материал. "
+            "Полностью переформулируй все предложения другими словами, смени структуру абзацев "
+            "и начни с новой фразы, сохранив только факты."
+        )
+    user = f"Заголовок новости: {title}\n\nФакты:\n{facts[:3500]}"
+    return system, user
+
+
 def build_news_prompt(item: NewsItem, *, strict_rewrite: bool = False) -> tuple[str, str]:
     system = (
         BASE_RULES
@@ -36,13 +90,7 @@ def build_news_prompt(item: NewsItem, *, strict_rewrite: bool = False) -> tuple[
             "сохранив только факты."
         )
 
-    source_text = (item.full_text or "").strip()
-    summary = (item.summary or "").strip()
-    if source_text and summary and summary not in source_text and len(summary) >= 40:
-        material = f"{summary}\n\n{source_text}"
-    else:
-        material = source_text or summary or item.title
-    user = f"Заголовок: {item.title}\n\nМатериал:\n{material[:4000]}"
+    user = f"Заголовок: {item.title}\n\nМатериал:\n{_news_material(item)}"
     return system, user
 
 

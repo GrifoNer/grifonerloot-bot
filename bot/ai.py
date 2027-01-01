@@ -9,7 +9,7 @@ from . import prompts
 from .config import Settings
 from .http import HttpClient, HttpError
 from .models import DiscountItem, FreeGameItem, MemeItem, NewsItem
-from .text_utils import clean_ai_text, is_too_similar
+from .text_utils import clean_ai_text, is_too_similar, similarity_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +21,19 @@ class AIClient:
         self._http = http
         self._settings = settings
 
-    async def complete(self, system_prompt: str, user_prompt: str, *, max_retries: int = 3) -> str | None:
+    async def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_retries: int = 3,
+        temperature: float | None = None,
+    ) -> str | None:
         payload = {
             "modelUri": self._settings.yandex_model_uri,
             "completionOptions": {
                 "stream": False,
-                "temperature": self._settings.yandex_temperature,
+                "temperature": self._settings.yandex_temperature if temperature is None else temperature,
                 "maxTokens": self._settings.yandex_max_tokens,
             },
             "messages": [
@@ -64,8 +71,15 @@ class AIClient:
         logger.error("YandexGPT недоступен после %s попыток: %s", max_retries, last_error)
         return None
 
-    async def _generate(self, system_prompt: str, user_prompt: str, *, breaking: bool = False) -> str | None:
-        raw = await self.complete(system_prompt, user_prompt)
+    async def _generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        breaking: bool = False,
+        temperature: float | None = None,
+    ) -> str | None:
+        raw = await self.complete(system_prompt, user_prompt, temperature=temperature)
         if not raw:
             return None
         cleaned = clean_ai_text(raw, breaking=breaking)
@@ -74,23 +88,67 @@ class AIClient:
             return None
         return cleaned
 
+    @staticmethod
+    def _log_too_similar(item: NewsItem, text: str, source_material: str, stage: str) -> None:
+        ratio4 = similarity_ratio(text, source_material, shingle_size=4)
+        ratio6 = similarity_ratio(text, source_material, shingle_size=6)
+        logger.warning(
+            "YandexGPT слишком близко пересказал источник (%s, 4-граммы %.2f, 6-граммы %.2f): %s",
+            stage,
+            ratio4,
+            ratio6,
+            item.title,
+        )
+
+    async def _extract_news_facts(self, item: NewsItem) -> str | None:
+        system, user = prompts.build_news_facts_prompt(item)
+        facts = await self._generate(system, user, temperature=0.3)
+        if not facts or len(facts) < 20:
+            return None
+        return facts
+
     async def generate_news(self, item: NewsItem) -> str | None:
         source_material = "\n".join(part for part in (item.title, item.summary, item.full_text) if part)
-        for attempt in range(2):
-            system, user = prompts.build_news_prompt(item, strict_rewrite=attempt > 0)
-            text = await self._generate(system, user)
-            if not text:
-                return None
-            if is_too_similar(text, source_material):
-                logger.warning(
-                    "YandexGPT слишком близко пересказал источник (попытка %s): %s",
-                    attempt + 1,
-                    item.title,
-                )
-                continue
+
+        # Шаг 1: обычный пересказ. Если модель пишет достаточно самостоятельно — на этом всё.
+        system, user = prompts.build_news_prompt(item)
+        text = await self._generate(system, user)
+        if not text:
+            return None
+        if not is_too_similar(text, source_material):
             return text
-        logger.error("Не удалось получить оригинальный текст новости: %s", item.title)
-        return None
+        self._log_too_similar(item, text, source_material, "прямой пересказ")
+
+        # Шаг 2: просим выписать голые факты своими словами, а пост пишем уже только по ним —
+        # исходный текст статьи на этом этапе модель не видит и копировать его не может.
+        facts = await self._extract_news_facts(item)
+        if facts:
+            base_temperature = self._settings.yandex_temperature
+            for attempt in range(2):
+                system, user = prompts.build_news_from_facts_prompt(
+                    item.title, facts, strict_rewrite=attempt > 0
+                )
+                temperature = min(1.0, base_temperature + (0.25 if attempt else 0.05))
+                text = await self._generate(system, user, temperature=temperature)
+                if not text:
+                    return None
+                if not is_too_similar(text, source_material):
+                    logger.info("Новость переписана по фактам (попытка %s): %s", attempt + 1, item.title)
+                    return text
+                self._log_too_similar(item, text, source_material, f"пересказ по фактам, попытка {attempt + 1}")
+            return None
+
+        # Если не удалось выписать факты — последняя попытка прямого переписывания
+        logger.warning("Не удалось выписать факты для новости, пробуем строгий пересказ: %s", item.title)
+        system, user = prompts.build_news_prompt(item, strict_rewrite=True)
+        text = await self._generate(system, user)
+        if not text:
+            return None
+        if is_too_similar(text, source_material):
+            self._log_too_similar(item, text, source_material, "строгий пересказ")
+            logger.error("Не удалось получить оригинальный текст новости: %s", item.title)
+            return None
+        return text
 
     async def generate_breaking(self, item: NewsItem) -> str | None:
         system, user = prompts.build_breaking_prompt(item)

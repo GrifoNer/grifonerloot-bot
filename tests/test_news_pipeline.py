@@ -249,22 +249,29 @@ def test_title_similarity_and_copy_similarity_helpers():
     )
 
 
+AI_SETTINGS = type("S", (), {
+    "yandex_model_uri": "gpt://folder/yandexgpt-lite",
+    "yandex_temperature": 0.7,
+    "yandex_max_tokens": 800,
+    "yandex_api_key": "key",
+})()
+
+
 def test_ai_client_retries_when_news_text_too_close_to_source():
     source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
     copied = source_material
+    facts = (
+        "- Valve представила новую игру.\n"
+        "- В ролике показали дату выхода и особенности геймплея.\n"
+        "- Другие подробности обещают раскрыть позже."
+    )
     original = (
         "Компания Valve удивила фанатов: разработчики показали ролик, "
         "назвали сроки и объяснили, чего ждать от проекта. Подробности обещают позже."
     )
     item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
-    http = FakeHttp({"ai": [copied, original]})
-    settings = type("S", (), {
-        "yandex_model_uri": "gpt://folder/yandexgpt-lite",
-        "yandex_temperature": 0.7,
-        "yandex_max_tokens": 800,
-        "yandex_api_key": "key",
-    })()
-    client = AIClient(http, settings)
+    http = FakeHttp({"ai": [copied, facts, original]})
+    client = AIClient(http, AI_SETTINGS)
     text = run(client.generate_news(item))
     assert text == original
     assert len(http.routes["ai"]) == 0
@@ -272,13 +279,67 @@ def test_ai_client_retries_when_news_text_too_close_to_source():
 
 def test_ai_client_refuses_news_when_all_attempts_are_copies():
     source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
+    facts = (
+        "- Valve представила новую игру.\n"
+        "- В ролике показали дату выхода и особенности геймплея.\n"
+        "- Другие подробности обещают раскрыть позже."
+    )
     item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
-    http = FakeHttp({"ai": [source_material, source_material]})
-    settings = type("S", (), {
-        "yandex_model_uri": "gpt://folder/yandexgpt-lite",
-        "yandex_temperature": 0.7,
-        "yandex_max_tokens": 800,
-        "yandex_api_key": "key",
-    })()
-    client = AIClient(http, settings)
+    http = FakeHttp({"ai": [source_material, facts, source_material, source_material]})
+    client = AIClient(http, AI_SETTINGS)
     assert run(client.generate_news(item)) is None
+    assert len(http.routes["ai"]) == 0
+
+
+def test_ai_client_uses_facts_without_passing_source_to_final_prompt():
+    source_material = "Valve анонсировала новую игру. " + LONG_DESCRIPTION
+    facts = (
+        "- Valve представила новую игру.\n"
+        "- В ролике показали дату выхода и особенности геймплея.\n"
+        "- Другие подробности обещают раскрыть позже."
+    )
+    original = (
+        "Компания Valve удивила фанатов: разработчики показали ролик, "
+        "назвали сроки и объяснили, чего ждать от проекта. Подробности обещают позже."
+    )
+
+    class RecordingHttp(FakeHttp):
+        def __init__(self, routes):
+            super().__init__(routes)
+            self.payloads = []
+
+        async def post_json(self, url, payload, **kwargs):
+            self.payloads.append(payload)
+            return await super().post_json(url, payload, **kwargs)
+
+    item = NewsItem(title="Valve анонсировала новую игру", summary=source_material, link="https://example.com")
+    http = RecordingHttp({"ai": [source_material, facts, original]})
+    client = AIClient(http, AI_SETTINGS)
+    assert run(client.generate_news(item)) == original
+    # В финальном запросе есть факты, но нет исходного текста статьи
+    final_user_prompt = http.payloads[-1]["messages"][1]["text"]
+    assert "Valve представила новую игру" in final_user_prompt
+    assert LONG_DESCRIPTION not in final_user_prompt
+    # На попытке по фактам температура повышена
+    assert http.payloads[-1]["completionOptions"]["temperature"] > AI_SETTINGS.yandex_temperature
+
+
+def test_news_facts_prompts_are_safe_and_use_facts_only():
+    from bot import prompts
+
+    item = NewsItem(title="Заголовок", summary="Описание", link="https://example.com", full_text="Полный текст статьи.")
+    facts_system, facts_user = prompts.build_news_facts_prompt(item)
+    assert "3–7 пунктов" in facts_system
+    assert "не копируй" in facts_system.lower()
+    assert "Полный текст статьи." in facts_user
+
+    post_system, post_user = prompts.build_news_from_facts_prompt(
+        "Заголовок", "- Факт первый\n- Факт второй"
+    )
+    assert "только факты" in post_system.lower() or "только факты из списка" in post_system.lower()
+    assert "120–200" in post_system
+    assert "Не добавляй @grifonerloot" in post_system
+    assert "Полный текст статьи." not in post_user
+    assert "- Факт первый" in post_user
+    strict_system, _ = prompts.build_news_from_facts_prompt("Заголовок", "- Факт", strict_rewrite=True)
+    assert "слишком похож" in strict_system
