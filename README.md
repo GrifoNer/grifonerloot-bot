@@ -1,5 +1,7 @@
 # 🎮 GrifoNer Loot — автопостер игрового Telegram-канала
 
+Репозиторий: **https://github.com/GrifoNer/grifonerloot-bot**
+
 Бот для канала [@grifonerloot](https://t.me/grifonerloot): сам публикует игровые новости, скидки Steam, бесплатные игры Epic Games, мемы, срочные новости и еженедельные опросы. Тексты постов генерирует **YandexGPT**, расписанием управляет **APScheduler**, Telegram-часть — **aiogram 3**.
 
 Проект переписан с нуля по мотивам старой версии бота: логика и формат постов сохранены, но исправлены частые ошибки (повторные посты, падения из-за синхронных запросов, «срочные» новости с нагнетанием, потерянные картинки и т.д.).
@@ -79,7 +81,7 @@ grifonerloot-bot/
 Нужен **Python 3.11+** (проверено на 3.13).
 
 ```bash
-git clone https://github.com/<ваш-аккаунт>/grifonerloot-bot.git
+git clone https://github.com/GrifoNer/grifonerloot-bot.git
 cd grifonerloot-bot
 
 python -m venv .venv
@@ -235,7 +237,7 @@ docker compose logs -f
 
 | Переменная | Обязательна | По умолчанию | Описание |
 |---|---|---|---|
-| `BOT_TOKEN` | да | — | Токен Telegram-бота (на Bothost подставляется автоматически) |
+| `BOT_TOKEN` | да | — | Токен Telegram-бота (на Bothost подставляется автоматически; поддерживается также имя `API_TOKEN`) |
 | `CHANNEL_ID` | да | — | `@username` канала или числовой ID `-100…` |
 | `ADMIN_ID` | да | — | Telegram ID администратора (число) |
 | `YANDEX_GPT_API_KEY` | да | — | API-ключ YandexGPT |
@@ -297,7 +299,7 @@ Reddit часто отвечает `429`/`403` с IP хостингов. Бот 
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                 # 64 теста
+pytest                 # 65 тестов
 python scripts/check_sources.py   # живая проверка источников (без Telegram и без публикаций)
 ```
 

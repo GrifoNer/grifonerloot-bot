@@ -26,11 +26,27 @@ def make_settings(**overrides):
 
 
 def test_load_settings_requires_vars(monkeypatch):
-    for name in ("BOT_TOKEN", "CHANNEL_ID", "ADMIN_ID", "YANDEX_GPT_API_KEY", "FOLDER_ID"):
+    for name in ("BOT_TOKEN", "API_TOKEN", "CHANNEL_ID", "ADMIN_ID", "YANDEX_GPT_API_KEY", "FOLDER_ID"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(ConfigError) as exc:
         load_settings(env_file=None)
     assert "BOT_TOKEN" in str(exc.value)
+
+
+def test_load_settings_accepts_api_token_alias(monkeypatch):
+    for name in ("BOT_TOKEN", "API_TOKEN", "CHANNEL_ID", "ADMIN_ID", "YANDEX_GPT_API_KEY", "FOLDER_ID"):
+        monkeypatch.delenv(name, raising=False)
+    env = {
+        "API_TOKEN": "123:ALIAS",
+        "CHANNEL_ID": "@grifonerloot",
+        "ADMIN_ID": "42",
+        "YANDEX_GPT_API_KEY": "key",
+        "FOLDER_ID": "folder",
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    settings = load_settings(env_file=None)
+    assert settings.bot_token == "123:ALIAS"
 
 
 def test_load_settings_parses(monkeypatch):

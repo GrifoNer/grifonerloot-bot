@@ -82,11 +82,14 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         if path.exists():
             load_dotenv(path, override=False)
 
-    missing = [
-        name
-        for name in ("BOT_TOKEN", "CHANNEL_ID", "ADMIN_ID", "YANDEX_GPT_API_KEY", "FOLDER_ID")
-        if not _env(name)
-    ]
+    # На Bothost токен может приходить как BOT_TOKEN или как API_TOKEN — поддерживаем оба имени
+    bot_token = _env("BOT_TOKEN") or _env("API_TOKEN")
+    missing: list[str] = []
+    if not bot_token:
+        missing.append("BOT_TOKEN")
+    missing.extend(
+        name for name in ("CHANNEL_ID", "ADMIN_ID", "YANDEX_GPT_API_KEY", "FOLDER_ID") if not _env(name)
+    )
     if missing:
         raise ConfigError(
             "Не заданы обязательные переменные окружения: "
@@ -118,7 +121,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         channel_tag = "@" + channel_tag
 
     return Settings(
-        bot_token=_env("BOT_TOKEN"),
+        bot_token=bot_token,
         channel_id=channel_id,
         admin_id=admin_id,
         yandex_api_key=_env("YANDEX_GPT_API_KEY"),
